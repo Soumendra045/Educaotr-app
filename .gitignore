@@ -4,6 +4,9 @@ venv/
 myenv/
 .myenv/
 env/
+assets/
+.assets/
+secrets
 
 # Environment variables
 .env
