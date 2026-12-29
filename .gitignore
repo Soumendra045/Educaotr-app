@@ -1,0 +1,45 @@
+# Python virtual environments
+venv/
+.venv/
+myenv/
+.myenv/
+env/
+
+# Environment variables
+.env
+.env.*
+!.env.example
+
+# Bytecode and caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.pyre/
+
+# SQLite and local databases
+*.sqlite3
+*.sqlite
+*.db
+
+# Logs and coverage
+*.log
+.coverage
+.coverage.*
+htmlcov/
+
+# Packaging / build artifacts
+build/
+dist/
+*.egg-info/
+.eggs/
+
+# IDE/editor files
+.vscode/
+.idea/
+
+# Misc
+/scratch/
+*.pem
+secrets/
