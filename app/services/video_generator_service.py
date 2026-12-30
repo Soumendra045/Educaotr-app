@@ -14,11 +14,11 @@ from app.core.config import settings
 
 logger = logging.getLogger(__name__)
 
-# Unified Dark Motion-Graphics Palette
-BG_DEEP = "#050A14"
-BG_NAVY = "#0B1222"
-BG_SLATE = "#111A2E"
-CARD_BG = "rgba(15, 23, 42, 0.82)"
+# Unified Pure Black Cinema Palette (3Blue1Brown / Fireship / Apple Keynote Dark)
+BG_DEEP = "#050507"
+BG_NAVY = "#09090B"
+BG_SLATE = "#111114"
+CARD_BG = "#111114"
 TEXT_WHITE = "#F8FAFC"
 TEXT_MUTED = "#CBD5E1"
 TEXT_DIM = "#64748B"
@@ -28,7 +28,7 @@ CORAL = "#F43F5E"
 MINT = "#34D399"
 PURPLE = "#A78BFA"
 SKY = "#38BDF8"
-BEAT_PAUSE_SECONDS = 0.25
+BEAT_PAUSE_SECONDS = 0.35
 
 # Crisp Lucide-style inline SVG icons (24x24 viewBox) — 42 universal icons across all course topics
 SVG_ICONS: dict[str, str] = {
@@ -102,7 +102,7 @@ def _pick_theme(course_title: str, lesson_title: str) -> dict[str, Any]:
         return {
             "accent": "#34D399", "accent_soft": "#A7F3D0", "secondary": "#38BDF8",
             "orb2": "#0369A1", "bg1": "#0B2938", "bg2": "#061822", "bg3": "#020A10",
-            "prompt": "student@linux-vm:~$", "term_title": "Terminal", "is_cli": True,
+            "prompt": "~$", "term_title": "Terminal", "is_cli": True,
         }
     return {
         "accent": "#FB7185", "accent_soft": "#FECDD3", "secondary": "#FBBF24",
@@ -387,23 +387,17 @@ def _render_scene_html(
     extra_meta: dict[str, Any] = {}
 
     if tpl == "hook_title":
-        badge = _esc(scene.get("badge") or "EduSkills Course")
+        badge = _esc(scene.get("badge") or "EduSkills Lesson")
         subheading = _esc(scene.get("subheading") or "")
-        hero_icon = _guess_icon(heading_plain)
-        token_html = (
-            f'<div class="token-pill hero-token anim-intro"><span class="tp-dot"></span>{token_label}</div>'
-            if token_label
-            else ""
-        )
         body_html = f"""
-        <div class="hero-wrap">
-          <div class="hero-badge-row anim-intro">
-            <div class="sticker-badge sticker-lg">{_icon_svg(hero_icon, accent, 36)}</div>
-            <div class="pill">{badge}</div>
-            {token_html}
+        <div class="be-hero-wrap anim-intro">
+          <div class="be-hero-num">{index + 1:02d}</div>
+          <div class="be-hero-copy">
+            <div class="be-hero-kicker">{badge}</div>
+            <h1 class="be-hero-title">{heading_html}</h1>
+            <div class="be-hero-bar"></div>
+            {f'<p class="be-hero-sub">{subheading}</p>' if subheading else ''}
           </div>
-          <h1 class="hero-title anim-intro">{heading_html}</h1>
-          <p class="hero-sub anim-intro">{subheading}</p>
         </div>
         """
 
@@ -634,12 +628,16 @@ def _render_scene_html(
         """
 
     elif tpl == "terminal":
-        rows = [r for r in (_extract_item(x, keep_hash=True) for x in (scene.get("lines") or [])[:5]) if r[0]]
+        raw_lines = [x for x in (scene.get("lines") or [])[:5]]
         lines_html = []
         term_lines_meta: list[str] = []
         term_prompt_str = str(theme.get("prompt") or "")
         term_title_str = _esc(theme.get("term_title") or "Example")
-        for i, (label, _, _, _) in enumerate(rows):
+        for i, raw in enumerate(raw_lines):
+            label, _, _, _ = _extract_item(raw, keep_hash=True)
+            if not label:
+                continue
+            output_str = str(raw.get("output") or "").strip() if isinstance(raw, dict) else ""
             if " #" in label:
                 cmd_part, cmt_part = label.split(" #", 1)
                 term_lines_meta.append(label)
@@ -648,11 +646,19 @@ def _render_scene_html(
                 term_lines_meta.append(label)
                 rendered_text = html.escape(label)
             p_html = f'<span class="term-prompt">{html.escape(term_prompt_str)}</span>' if term_prompt_str else ""
+            out_html = (
+                f'<div class="term-output">{html.escape(output_str)}</div>'
+                if output_str
+                else ""
+            )
             lines_html.append(
-                f'<div id="s{index}-item-{i}" class="term-line anim-item">'
+                f'<div id="s{index}-item-{i}" class="term-entry anim-item">'
+                f'<div class="term-line">'
                 f'{p_html}'
                 f'<span class="term-text-wrap"><span class="term-text" data-raw="{html.escape(label)}">{rendered_text}</span>'
                 f'<span class="term-cursor"></span></span>'
+                f'</div>'
+                f'{out_html}'
                 f'</div>'
             )
         hl_idx = scene.get("highlight_line")
@@ -801,8 +807,22 @@ def _render_scene_html(
         """
 
     footnote_html = f'<div class="scene-footnote">{note}</div>' if note else ""
-    # Subtitles intentionally disabled for a cleaner, unobstructed visual layout
-    tex_cls = ("tex-dots", "tex-grid", "tex-slash")[index % 3]
+    # Minimal Breakeven-style top-left chapter badge (skip on Scene 0 opening hero)
+    chip_raw = html.unescape(heading_plain)
+    short_chip_text = _esc(chip_raw[:38] + ("…" if len(chip_raw) > 38 else ""))
+    chapter_chip_html = (
+        f'<div class="chapter-chip"><span class="chapter-num">{index + 1:02d}</span><span class="chapter-label">{short_chip_text}</span></div>'
+        if index > 0 and short_chip_text
+        else ""
+    )
+    # Minimal bottom-center 2-4 word anchor pill (NOT subtitles)
+    anchor_raw = (scene.get("token_label") or scene.get("highlight_word") or "").strip()
+    anchor_words = " ".join(anchor_raw.split()[:4]).upper()
+    anchor_html = (
+        f'<div class="anchor-pill">{_esc(anchor_words)}</div>'
+        if index > 0 and anchor_words and not note
+        else ""
+    )
 
     html_block = f"""
     <section
@@ -813,15 +833,12 @@ def _render_scene_html(
       data-duration="{duration:.3f}"
       data-track-index="1"
     >
-      <div class="bg-tex {tex_cls}"></div>
-      <div class="bg-orb bg-orb-1"></div>
-      <div class="bg-orb bg-orb-2"></div>
-      <div class="bg-particles">{_particles_html(index, accent)}</div>
-      <div class="bg-vignette"></div>
+      {chapter_chip_html}
       <div class="brand-mark">EduSkills</div>
       <div class="scene-inner">
         {body_html}
       </div>
+      {anchor_html}
       {footnote_html}
     </section>
     """
@@ -848,9 +865,14 @@ def build_hyperframes_html(
     width: int = 1280,
     height: int = 720,
     bespoke_scenes: list[dict[str, str] | None] | None = None,
+    intro_duration: float = 0.0,
+    outro_duration: float = 0.0,
+    next_lesson_title: str | None = None,
+    outro_takeaway: str | None = None,
 ) -> str:
     """Build a polished dark motion-graphics HyperFrames video supporting BOTH bespoke AI-written
-    scenes (unique HTML/SVG/GSAP per scene) and graceful per-scene fallback templates."""
+    scenes (unique HTML/SVG/GSAP per scene), reusable EduSkills intro/outro bumpers,
+    and graceful per-scene fallback templates."""
     theme = _pick_theme(course_title, lesson_title)
     accent = theme["accent"]
     accent_soft = theme["accent_soft"]
@@ -860,11 +882,37 @@ def build_hyperframes_html(
     bg2 = theme["bg2"]
     bg3 = theme["bg3"]
 
-    cursor = 0.0
+    intro_dur = max(0.0, float(intro_duration or 0.0))
+    outro_dur = max(0.0, float(outro_duration or 0.0))
+    cursor = intro_dur
     sections: list[str] = []
     scene_meta: list[dict[str, Any]] = []
     bespoke_css_blocks: list[str] = []
     bespoke_js_map: dict[int, str] = {}
+
+    if intro_dur > 0:
+        sections.append(f"""
+    <section
+      id="intro-bumper"
+      class="clip bumper-scene"
+      data-start="0.000"
+      data-duration="{intro_dur:.3f}"
+      data-track-index="1"
+    >
+      <div class="bumper-glow"></div>
+      <div class="bumper-inner">
+        <div class="bumper-mark">
+          <svg width="64" height="64" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+            <polygon points="32,4 58,19 58,45 32,60 6,45 6,19" stroke="{accent}" stroke-width="3.5" fill="{accent}1A"/>
+            <path d="M22 33L29 40L43 24" stroke="#FFFFFF" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </div>
+        <div class="bumper-brand">EDUSKILLS</div>
+        <div class="bumper-line"></div>
+        <div class="bumper-sub">{_esc(lesson_title)}</div>
+      </div>
+    </section>
+""")
 
     for idx, scene in enumerate(scenes):
         dur = max(1.5, float(scene_durations[idx]))
@@ -880,11 +928,6 @@ def build_hyperframes_html(
       data-duration="{dur:.3f}"
       data-track-index="1"
     >
-      <div class="bg-tex {tex_cls}"></div>
-      <div class="bg-orb bg-orb-1"></div>
-      <div class="bg-orb bg-orb-2"></div>
-      <div class="bg-particles">{_particles_html(idx, accent)}</div>
-      <div class="bg-vignette"></div>
       <div class="brand-mark">EduSkills</div>
       <div class="bespoke-stage">
         {custom["html"]}
@@ -908,9 +951,41 @@ def build_hyperframes_html(
         scene_meta.append(meta)
         cursor += dur
 
+    outro_start = cursor
+    if outro_dur > 0:
+        next_html = (
+            f'<div class="outro-next"><span class="outro-next-label">UP NEXT</span> {_esc(next_lesson_title)}</div>'
+            if (next_lesson_title and next_lesson_title.strip())
+            else f'<div class="outro-next">{_esc(course_title)}</div>'
+        )
+        takeaway_html = (
+            f'<div class="outro-takeaway">{_esc(outro_takeaway.strip())}</div>'
+            if (outro_takeaway and outro_takeaway.strip())
+            else ""
+        )
+        sections.append(f"""
+    <section
+      id="outro-bumper"
+      class="clip bumper-scene"
+      data-start="{outro_start:.3f}"
+      data-duration="{outro_dur:.3f}"
+      data-track-index="1"
+    >
+      <div class="bumper-glow bumper-glow-outro"></div>
+      <div class="bumper-inner">
+        <div class="bumper-kicker">LESSON COMPLETE</div>
+        <div class="bumper-brand outro-brand">EDUSKILLS</div>
+        <div class="bumper-line"></div>
+        {takeaway_html}
+        {next_html}
+      </div>
+    </section>
+""")
+        cursor += outro_dur
+
     bespoke_css_extra = "\n".join(bespoke_css_blocks)
     bespoke_js_cases = "\n".join(
-        f"        if (s.index === {i}) {{ try {{ const beats = s.beats || []; const bt = (bi) => (beats[bi] ? beats[bi].start : Math.min(t0 + dur - 0.4, t0 + 0.25 + bi * 2.2)); const bd = (bi) => (beats[bi] ? beats[bi].duration : 2.0); {js} }} catch (err) {{ console.error('bespoke scene {i} err', err); }} return; }}"
+        f"        if (s.index === {i}) {{ try {{ const beats = s.beats || []; const bt = (bi) => (beats[bi] ? beats[bi].start : Math.min(t0 + dur - 0.4, t0 + 0.25 + bi * 2.2)); const bd = (bi) => (beats[bi] ? beats[bi].duration : 2.0); {js} }} catch (err) {{ console.error('bespoke scene {i} err', err); }} ensureBespokeVisible(); return; }}"
         for i, js in bespoke_js_map.items()
     )
 
@@ -940,10 +1015,117 @@ def build_hyperframes_html(
       display: flex;
       flex-direction: column;
       justify-content: center;
-      padding: 58px 72px 76px;
+      padding: 82px 72px 78px;
       overflow: hidden;
-      background: radial-gradient(ellipse at 18% 18%, {bg1} 0%, {bg2} 48%, {bg3} 100%);
+      background:
+        radial-gradient(circle at 18% 82%, rgba(7, 68, 46, 0.72) 0%, transparent 52%),
+        radial-gradient(circle at 84% 26%, rgba(8, 55, 72, 0.65) 0%, transparent 50%),
+        #020B0D;
       color: {TEXT_WHITE};
+    }}
+    /* Minimal Breakeven-inspired chapter chip + anchor pill */
+    .chapter-chip {{
+      position: absolute;
+      top: 24px;
+      left: 36px;
+      z-index: 6;
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+    }}
+    .chapter-num {{
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-width: 30px;
+      height: 26px;
+      padding: 0 7px;
+      border-radius: 7px;
+      background: #38BDF8;
+      color: #020B0D;
+      font-size: 13px;
+      font-weight: 900;
+      letter-spacing: 0.02em;
+    }}
+    .chapter-label {{
+      font-size: 15px;
+      font-weight: 700;
+      color: #F8FAFC;
+      padding-bottom: 3px;
+      border-bottom: 2px solid #34D399;
+    }}
+    .anchor-pill {{
+      position: absolute;
+      left: 50%;
+      bottom: 24px;
+      transform: translateX(-50%);
+      z-index: 6;
+      padding: 8px 20px 8px 18px;
+      border-radius: 8px;
+      background: rgba(6, 14, 20, 0.88);
+      border: 1px solid rgba(56, 189, 248, 0.28);
+      border-left: 4px solid #38BDF8;
+      color: #F8FAFC;
+      font-size: 14px;
+      font-weight: 800;
+      letter-spacing: 0.1em;
+      text-transform: uppercase;
+      white-space: nowrap;
+      box-shadow: 0 10px 26px rgba(0, 0, 0, 0.45);
+    }}
+    /* Clean Chapter-style Opening Hero (01 + bold title) */
+    .be-hero-wrap {{
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 36px;
+      max-width: 980px;
+      margin: 0 auto;
+    }}
+    .be-hero-num {{
+      width: 136px;
+      height: 136px;
+      border-radius: 26px;
+      background: #38BDF8;
+      color: #020B0D;
+      font-size: 62px;
+      font-weight: 900;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      box-shadow: 0 18px 46px rgba(56, 189, 248, 0.28);
+    }}
+    .be-hero-copy {{ display: flex; flex-direction: column; gap: 12px; }}
+    .be-hero-kicker {{
+      font-size: 15px;
+      font-weight: 800;
+      letter-spacing: 0.16em;
+      text-transform: uppercase;
+      color: #38BDF8;
+    }}
+    .be-hero-title {{
+      font-size: 54px;
+      font-weight: 900;
+      line-height: 1.08;
+      color: #FFFFFF;
+    }}
+    .be-hero-title .hl-word {{ border-bottom: none; padding-bottom: 0; }}
+    .be-hero-bar {{
+      width: 160px;
+      height: 4px;
+      border-radius: 999px;
+      background: #34D399;
+      box-shadow: 0 0 14px rgba(52, 211, 153, 0.65);
+      margin-top: 2px;
+    }}
+    .be-hero-sub {{
+      font-size: 22px;
+      font-weight: 400;
+      color: #CBD5E1;
+      line-height: 1.4;
+      max-width: 680px;
+      margin-top: 4px;
     }}
     .bg-tex {{ position: absolute; inset: 0; pointer-events: none; opacity: 0.22; }}
     .tex-dots {{ background-image: radial-gradient(rgba(255,255,255,0.22) 1px, transparent 1px); background-size: 32px 32px; }}
@@ -1113,12 +1295,14 @@ def build_hyperframes_html(
       display: inline-flex;
       align-items: center;
       gap: 9px;
-      padding: 10px 24px;
+      padding: 8px 22px;
+      margin-top: 10px;
+      margin-bottom: 18px;
       border-radius: 999px;
       background: {MINT};
       color: #0B1222;
       font-family: "Courier New", ui-monospace, monospace;
-      font-size: 20px;
+      font-size: 18px;
       font-weight: 900;
       box-shadow: 0 10px 26px rgba(52, 211, 153, 0.32);
     }}
@@ -1389,8 +1573,8 @@ def build_hyperframes_html(
       align-items: center;
       justify-content: center;
     }}
-    .flow-label {{ font-size: 20px; font-weight: 800; color: {TEXT_WHITE}; line-height: 1.25; }}
-    .flow-sub {{ font-size: 14px; color: {TEXT_MUTED}; }}
+    .flow-label {{ font-size: 22px; font-weight: 800; color: {TEXT_WHITE}; line-height: 1.25; }}
+    .flow-sub {{ font-size: 17px; color: {TEXT_MUTED}; }}
     .flow-arrow {{ display: flex; align-items: center; justify-content: center; flex-shrink: 0; }}
 
     /* Comparison */
@@ -1444,19 +1628,26 @@ def build_hyperframes_html(
     .dot.red {{ background: #EF4444; }}
     .dot.yellow {{ background: #F59E0B; }}
     .dot.green {{ background: #10B981; }}
-    .term-title {{ margin: 0 auto; font-size: 14px; font-weight: 600; color: #94A3B8; padding-right: 44px; }}
-    .term-body {{ padding: 26px 28px; display: flex; flex-direction: column; gap: 16px; min-height: 220px; }}
+    .term-title {{ margin: 0 auto; font-size: 16px; font-weight: 600; color: #94A3B8; padding-right: 44px; }}
+    .term-body {{ padding: 24px 30px; display: flex; flex-direction: column; gap: 14px; min-height: 220px; }}
+    .term-entry {{ display: flex; flex-direction: column; gap: 6px; padding: 6px 10px; border-radius: 10px; }}
     .term-line {{
       display: flex;
       align-items: center;
       flex-wrap: wrap;
       gap: 10px;
       font-family: "Courier New", ui-monospace, monospace;
-      font-size: 21px;
-      line-height: 1.35;
+      font-size: 23px;
+      line-height: 1.38;
       color: #F8FAFC;
-      padding: 6px 10px;
-      border-radius: 8px;
+    }}
+    .term-output {{
+      font-family: "Courier New", ui-monospace, monospace;
+      font-size: 19px;
+      line-height: 1.35;
+      color: #94A3B8;
+      padding-left: 26px;
+      border-left: 2px solid rgba(148, 163, 184, 0.25);
     }}
     .term-prompt {{ color: {MINT}; font-weight: 800; }}
     .term-cmt {{ color: {PILL_YELLOW}; opacity: 0.9; }}
@@ -1513,9 +1704,11 @@ def build_hyperframes_html(
     .scene-footnote {{
       position: absolute;
       left: 72px;
-      bottom: 58px;
+      right: 72px;
+      bottom: 20px;
       z-index: 4;
       font-size: 14px;
+      text-align: center;
       color: {TEXT_DIM};
     }}
     .subtitle-dock {{
@@ -1549,11 +1742,106 @@ def build_hyperframes_html(
       position: absolute;
       inset: 0;
       z-index: 2;
-      padding: 44px 56px;
+      padding: 60px 72px 46px;
       display: flex;
       align-items: center;
       justify-content: center;
       overflow: hidden;
+      box-sizing: border-box;
+    }}
+    /* Reusable EduSkills Intro / Outro Bumpers */
+    .bumper-scene {{
+      position: absolute;
+      inset: 0;
+      z-index: 10;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background:
+        radial-gradient(circle at 18% 82%, rgba(7, 68, 46, 0.72) 0%, transparent 52%),
+        radial-gradient(circle at 84% 26%, rgba(8, 55, 72, 0.65) 0%, transparent 50%),
+        #020B0D;
+      overflow: hidden;
+    }}
+    .bumper-glow {{
+      position: absolute;
+      width: 520px;
+      height: 520px;
+      border-radius: 50%;
+      background: radial-gradient(circle, {accent}2B 0%, transparent 68%);
+      pointer-events: none;
+    }}
+    .bumper-glow-outro {{
+      background: radial-gradient(circle, {accent}22 0%, transparent 68%);
+    }}
+    .bumper-inner {{
+      position: relative;
+      z-index: 2;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      text-align: center;
+      gap: 14px;
+      padding: 0 72px;
+    }}
+    .bumper-mark {{ margin-bottom: 4px; }}
+    .bumper-kicker {{
+      font-size: 13px;
+      font-weight: 800;
+      letter-spacing: 0.22em;
+      color: {accent};
+      text-transform: uppercase;
+    }}
+    .bumper-brand {{
+      font-size: 56px;
+      font-weight: 900;
+      letter-spacing: 0.14em;
+      color: #FFFFFF;
+      line-height: 1.05;
+    }}
+    .outro-brand {{ font-size: 46px; }}
+    .bumper-line {{
+      width: 120px;
+      height: 3px;
+      border-radius: 999px;
+      background: {accent};
+      box-shadow: 0 0 18px {accent}AA;
+      transform-origin: center center;
+    }}
+    .bumper-sub {{
+      max-width: 780px;
+      font-size: 22px;
+      font-weight: 500;
+      color: #CBD5E1;
+      line-height: 1.35;
+      margin-top: 4px;
+    }}
+    .outro-next {{
+      max-width: 780px;
+      font-size: 20px;
+      font-weight: 500;
+      color: #CBD5E1;
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      margin-top: 6px;
+    }}
+    .outro-takeaway {{
+      max-width: 820px;
+      font-size: 21px;
+      font-weight: 500;
+      color: #E2E8F0;
+      line-height: 1.4;
+      margin-top: 4px;
+    }}
+    .outro-next-label {{
+      font-size: 11px;
+      font-weight: 800;
+      letter-spacing: 0.14em;
+      color: #050507;
+      background: {accent};
+      padding: 4px 10px;
+      border-radius: 999px;
     }}
 {bespoke_css_extra}
   </style>
@@ -1572,9 +1860,39 @@ def build_hyperframes_html(
       const tl = gsap.timeline({{ paused: true }});
 
       const totalDur = {total_duration:.3f};
+      const introDur = {intro_dur:.3f};
+      const outroStart = {outro_start:.3f};
+      const outroDur = {outro_dur:.3f};
       const progFill = document.getElementById("progress-fill");
       if (progFill && totalDur > 0) {{
         tl.fromTo(progFill, {{ scaleX: 0 }}, {{ scaleX: 1, duration: totalDur, ease: "none" }}, 0);
+      }}
+
+      // EduSkills ~2s Intro Bumper animation
+      const introEl = document.getElementById("intro-bumper");
+      if (introEl && introDur > 0) {{
+        tl.set(introEl, {{ opacity: 1 }}, 0);
+        const mark = introEl.querySelector(".bumper-mark");
+        const brand = introEl.querySelector(".bumper-brand");
+        const line = introEl.querySelector(".bumper-line");
+        const sub = introEl.querySelector(".bumper-sub");
+        if (mark) tl.fromTo(mark, {{ scale: 0.78, opacity: 0.4 }}, {{ scale: 1, opacity: 1, duration: 0.42, ease: "back.out(1.4)" }}, 0.05);
+        if (brand) tl.fromTo(brand, {{ y: 14, opacity: 0.4 }}, {{ y: 0, opacity: 1, duration: 0.38, ease: "power3.out" }}, 0.14);
+        if (line) tl.fromTo(line, {{ scaleX: 0 }}, {{ scaleX: 1, duration: 0.45, ease: "power2.out" }}, 0.25);
+        if (sub) tl.fromTo(sub, {{ y: 10, opacity: 0 }}, {{ y: 0, opacity: 1, duration: 0.35, ease: "power2.out" }}, 0.38);
+        tl.to(introEl, {{ opacity: 0, duration: 0.28, ease: "power2.in", immediateRender: false }}, Math.max(0.5, introDur - 0.28));
+      }}
+
+      // EduSkills ~3s Outro Bumper animation (stays solidly visible right through the last frame!)
+      const outroEl = document.getElementById("outro-bumper");
+      if (outroEl && outroDur > 0) {{
+        tl.set(outroEl, {{ opacity: 1 }}, outroStart);
+        const obrand = outroEl.querySelector(".bumper-brand");
+        const oline = outroEl.querySelector(".bumper-line");
+        const onext = outroEl.querySelector(".outro-next");
+        if (obrand) tl.fromTo(obrand, {{ y: 12, opacity: 0.65 }}, {{ y: 0, opacity: 1, duration: 0.35, ease: "power3.out" }}, outroStart + 0.05);
+        if (oline) tl.fromTo(oline, {{ scaleX: 0 }}, {{ scaleX: 1, duration: 0.4, ease: "power2.out" }}, outroStart + 0.16);
+        if (onext) tl.fromTo(onext, {{ y: 8, opacity: 0.4 }}, {{ y: 0, opacity: 1, duration: 0.35, ease: "power2.out" }}, outroStart + 0.28);
       }}
 
       meta.forEach((s) => {{
@@ -1585,8 +1903,12 @@ def build_hyperframes_html(
         const tEnd = t0 + dur;
         const inner = el.querySelector(".scene-inner");
 
-        // Crisp fast fade-in / fade-out (immediateRender: false fixes dark/blank frames!)
-        tl.fromTo(el, {{ opacity: 0 }}, {{ opacity: 1, duration: 0.18, ease: "power2.out" }}, t0);
+        // Crisp fast fade-in / fade-out (Scene 0 starts fully visible immediately when no intro bumper!)
+        if (s.index === 0 && introDur <= 0) {{
+          tl.set(el, {{ opacity: 1 }}, 0);
+        }} else {{
+          tl.fromTo(el, {{ opacity: 0 }}, {{ opacity: 1, duration: 0.2, ease: "power2.out" }}, t0);
+        }}
         if (dur > 1.2) {{
           tl.to(el, {{ opacity: 0, duration: 0.15, ease: "power2.in", immediateRender: false }}, Math.max(t0 + 0.3, tEnd - 0.15));
         }}
@@ -1610,9 +1932,67 @@ def build_hyperframes_html(
           tl.fromTo(wb, {{ scaleY: 0.35 }}, {{ scaleY: 1.35, duration: beat, ease: "sine.inOut", repeat: repeats, yoyo: true }}, t0);
         }});
 
-        // Bespoke AI-written custom scene animation (isolated per scene)
+        // Bespoke AI-written custom scene animation + GUARANTEED continuous beat choreographer
         if (s.template === "bespoke") {{
+          const stage = el.querySelector(".bespoke-stage");
+          if (stage) {{
+            // Gentle living camera push/drift (clamped so edge cards NEVER clip!)
+            const driftX = (s.index % 2 === 0 ? -6 : 6);
+            const driftY = (s.index % 3 === 0 ? -4 : 4);
+            tl.fromTo(
+              stage,
+              {{ scale: 1.0, x: 0, y: 0 }},
+              {{ scale: 1.018, x: driftX, y: driftY, duration: dur, ease: "none" }},
+              t0
+            );
+          }}
+
+          // Automatic [data-beat] spotlight choreographer (never dim headings OR wrappers containing headings!)
+          const beatEls = Array.from(el.querySelectorAll("[data-beat]")).filter(
+            (node) => !/^(H1|H2|H3)$/.test(node.tagName) && !node.querySelector("h1, h2, h3")
+          );
+          if (beatEls.length > 0 && Array.isArray(s.beats) && s.beats.length > 0) {{
+            let prevBeatEls = [];
+            s.beats.forEach((b, bi) => {{
+              const btStart = b.start;
+              const cur = beatEls.filter((node) => Number(node.getAttribute("data-beat")) === bi);
+              if (cur.length === 0) return;
+
+              if (prevBeatEls.length > 0) {{
+                tl.to(
+                  prevBeatEls,
+                  {{ opacity: 0.72, scale: 0.99, y: 0, duration: 0.35, ease: "power2.out", immediateRender: false }},
+                  btStart
+                );
+              }}
+              tl.to(
+                cur,
+                {{
+                  opacity: 1,
+                  scale: 1.035,
+                  y: -4,
+                  duration: 0.42,
+                  ease: "back.out(1.25)",
+                  immediateRender: false,
+                }},
+                btStart
+              );
+              prevBeatEls = cur;
+            }});
+          }}
+
+          // Safety guard: guarantee headings and bespoke root wrapper NEVER remain hidden or dimmed
+          const ensureBespokeVisible = () => {{
+            const roots = [];
+            if (stage && stage.firstElementChild) roots.push(stage.firstElementChild);
+            el.querySelectorAll("h1, h2, h3").forEach((h) => roots.push(h));
+            if (roots.length > 0) {{
+              tl.to(roots, {{ opacity: 1, duration: 0.25, ease: "power2.out", immediateRender: false }}, t0 + 0.12);
+            }}
+          }};
+
 {bespoke_js_cases}
+          ensureBespokeVisible();
           return;
         }}
 
@@ -1665,6 +2045,15 @@ def build_hyperframes_html(
               ease: "power2.out",
               onUpdate: () => {{ numEl.textContent = String(Math.round(counter.v)); }}
             }}, t0 + 0.35);
+          }}
+        }} else if (s.template === "terminal") {{
+          // Never show an empty terminal window during intro_voice!
+          const firstEntry = document.getElementById(`s${{s.index}}-item-0`);
+          el.querySelectorAll(".anim-item").forEach((it, idx) => {{
+            gsap.set(it, {{ opacity: idx === 0 ? 0.55 : 0, y: idx === 0 ? 0 : 12 }});
+          }});
+          if (firstEntry) {{
+            tl.to(firstEntry, {{ opacity: 0.85, duration: 0.25, ease: "power2.out" }}, t0 + 0.2);
           }}
         }} else {{
           el.querySelectorAll(".anim-item").forEach((it) => gsap.set(it, {{ opacity: 0, y: 16 }}));
@@ -1720,15 +2109,40 @@ def build_hyperframes_html(
               tl.fromTo(itemEl, {{ opacity: 0, y: 6 }}, {{ opacity: 1, y: 0, duration: 0.2 }}, bt);
               const txtEl = itemEl.querySelector(".term-text");
               const curEl = itemEl.querySelector(".term-cursor");
+              const outEl = itemEl.querySelector(".term-output");
+              if (outEl) gsap.set(outEl, {{ opacity: 0, y: 4 }});
+              let outDelay = 0.7;
               if (txtEl) {{
                 const fullHtml = txtEl.innerHTML;
-                const rawLen = (txtEl.getAttribute("data-raw") || "").length;
-                const typeDur = Math.min(Math.max(0.55, rawLen * 0.028), Math.max(0.8, bDur * 0.55));
+                const rawText = txtEl.getAttribute("data-raw") || txtEl.textContent || "";
+                const rawLen = rawText.length;
+                const typeDur = Math.min(Math.max(0.65, rawLen * 0.032), Math.max(0.95, bDur * 0.58));
+                outDelay = 0.08 + typeDur + 0.14;
                 const obj = {{ n: 0 }};
-                tl.fromTo(txtEl, {{ clipPath: "inset(0 100% 0 0)" }}, {{ clipPath: "inset(0 0% 0 0)", duration: typeDur, ease: "none" }}, bt + 0.05);
+                txtEl.textContent = "";
+                tl.to(
+                  obj,
+                  {{
+                    n: rawLen,
+                    duration: typeDur,
+                    ease: "none",
+                    onUpdate: () => {{
+                      const count = Math.round(obj.n);
+                      if (count >= rawLen) {{
+                        txtEl.innerHTML = fullHtml;
+                      }} else {{
+                        txtEl.textContent = rawText.slice(0, count);
+                      }}
+                    }},
+                  }},
+                  bt + 0.05
+                );
                 if (curEl) {{
                   tl.fromTo(curEl, {{ opacity: 1 }}, {{ opacity: 0, duration: 0.35, repeat: Math.max(1, Math.floor(typeDur / 0.35)), yoyo: true }}, bt + 0.05);
                 }}
+              }}
+              if (outEl) {{
+                tl.to(outEl, {{ opacity: 1, y: 0, duration: 0.28, ease: "power2.out" }}, bt + outDelay);
               }}
               if (s.highlight_line !== undefined && s.highlight_line === b.item_index) {{
                 itemEl.classList.add("term-line-hl");
@@ -1775,16 +2189,108 @@ def build_hyperframes_html(
 """
 
 
-async def synthesize_scene_audio(text: str, out_mp3_path: str, voice: str | None = None) -> None:
-    import edge_tts
+def _trim_silence_to_mp3(input_path: str, out_mp3_path: str) -> None:
+    """Trim excess leading/trailing silence, apply pitch-preserving TTS_SPEED, and encode to 96k MP3."""
+    speed = float(getattr(settings, "TTS_SPEED", 1.08) or 1.0)
+    speed = max(0.75, min(1.5, speed))
+    af_chain = (
+        "silenceremove=start_periods=1:start_threshold=-45dB:start_silence=0.05,"
+        "areverse,silenceremove=start_periods=1:start_threshold=-45dB:start_silence=0.08,areverse"
+    )
+    if abs(speed - 1.0) > 0.01:
+        af_chain = f"{af_chain},atempo={speed:.3f}"
+    try:
+        cmd = [
+            "ffmpeg", "-y",
+            "-i", input_path,
+            "-af", af_chain,
+            "-c:a", "libmp3lame",
+            "-b:a", "96k",
+            out_mp3_path,
+        ]
+        subprocess.run(cmd, check=True, capture_output=True)
+        if os.path.isfile(out_mp3_path) and os.path.getsize(out_mp3_path) > 500:
+            os.remove(input_path)
+            return
+    except Exception as exc:
+        logger.warning("[VideoGen] Silence trim skipped (%s); converting raw TTS audio.", exc)
 
-    selected_voice = voice or settings.EDGE_TTS_VOICE or "en-IN-NeerjaNeural"
+    # Fallback: plain encode without silence trimming
+    try:
+        subprocess.run(
+            ["ffmpeg", "-y", "-i", input_path, "-c:a", "libmp3lame", "-b:a", "96k", out_mp3_path],
+            check=True,
+            capture_output=True,
+        )
+        if os.path.exists(input_path):
+            os.remove(input_path)
+    except Exception:
+        shutil.move(input_path, out_mp3_path)
+
+
+async def _synthesize_via_maya_tts(text: str, out_mp3_path: str) -> bool:
+    """Call Maya2-Native FastAPI server (e.g. Colab tunnel). Returns True on success."""
+    maya_url = (getattr(settings, "MAYA_TTS_URL", None) or "").strip().rstrip("/")
+    if not maya_url:
+        return False
+    import httpx
+
+    endpoint = f"{maya_url}/tts"
+    payload = {
+        "text": text,
+        "voice": (getattr(settings, "MAYA_TTS_VOICE", "Kayal") or "Kayal").strip(),
+        "lang": (getattr(settings, "MAYA_TTS_LANG", "en") or "en").strip(),
+        "normalize": True,
+    }
+    timeout_sec = float(getattr(settings, "MAYA_TTS_TIMEOUT_SECONDS", 90.0))
+    raw_wav = f"{out_mp3_path}.maya.wav"
+    try:
+        async with httpx.AsyncClient(timeout=timeout_sec) as client:
+            resp = await client.post(endpoint, json=payload)
+            resp.raise_for_status()
+            if len(resp.content) < 500:
+                raise RuntimeError(f"Maya TTS returned empty audio ({len(resp.content)} bytes)")
+            Path(raw_wav).write_bytes(resp.content)
+        await asyncio.to_thread(_trim_silence_to_mp3, raw_wav, out_mp3_path)
+        return True
+    except Exception as exc:
+        if os.path.exists(raw_wav):
+            os.remove(raw_wav)
+        logger.warning("[VideoGen] Maya TTS failed (%s); falling back to edge-tts.", exc)
+        return False
+
+
+async def synthesize_scene_audio(text: str, out_mp3_path: str, voice: str | None = None) -> None:
     clean_text = _strip_markdown(text)
     if not clean_text:
         clean_text = "Let us continue with this lesson."
 
-    communicate = edge_tts.Communicate(text=clean_text, voice=selected_voice)
-    await communicate.save(out_mp3_path)
+    provider = (getattr(settings, "TTS_PROVIDER", "edge") or "edge").strip().lower()
+    maya_url = (getattr(settings, "MAYA_TTS_URL", None) or "").strip()
+    if provider == "maya":
+        if not maya_url:
+            raise RuntimeError("TTS_PROVIDER=maya but MAYA_TTS_URL is not configured.")
+        ok = await _synthesize_via_maya_tts(clean_text, out_mp3_path)
+        if ok:
+            return
+        if not getattr(settings, "MAYA_FALLBACK_TO_EDGE", False):
+            raise RuntimeError(
+                f"Maya TTS failed at {maya_url}/tts and MAYA_FALLBACK_TO_EDGE=false. "
+                "Restart your Colab Maya server/ngrok tunnel and retry."
+            )
+    elif provider != "edge" and maya_url:
+        ok = await _synthesize_via_maya_tts(clean_text, out_mp3_path)
+        if ok:
+            return
+
+    import edge_tts
+
+    selected_voice = voice or settings.EDGE_TTS_VOICE or "en-IN-NeerjaNeural"
+    selected_rate = (getattr(settings, "EDGE_TTS_RATE", "-8%") or "+0%").strip()
+    raw_path = f"{out_mp3_path}.raw.mp3"
+    communicate = edge_tts.Communicate(text=clean_text, voice=selected_voice, rate=selected_rate)
+    await communicate.save(raw_path)
+    await asyncio.to_thread(_trim_silence_to_mp3, raw_path, out_mp3_path)
 
 
 def generate_silence_mp3(duration_sec: float, out_path: str) -> None:
@@ -1835,6 +2341,7 @@ def render_with_hyperframes_and_compress(
     audio_path: str,
     final_mp4_path: str,
     fps: int = 24,
+    audio_sample_rate: int = 48000,
 ) -> None:
     raw_mp4 = os.path.join(project_dir, "raw_render.mp4")
     render_cmd = [
@@ -1853,9 +2360,11 @@ def render_with_hyperframes_and_compress(
         "-c:v", "libx264",
         "-preset", "fast",
         "-tune", "stillimage",
-        "-crf", "28",
+        "-crf", "20",
+        "-pix_fmt", "yuv420p",
         "-c:a", "aac",
-        "-b:a", "96k",
+        "-b:a", "128k",
+        "-ar", str(audio_sample_rate),
         "-shortest",
         "-movflags", "+faststart",
         final_mp4_path,
@@ -1871,13 +2380,25 @@ async def build_lesson_video_mp4(
     scenes: list[dict[str, Any]],
     voice: str | None = None,
     usage_collector: list[dict[str, Any]] | None = None,
+    next_lesson_title: str | None = None,
+    outro_takeaway: str | None = None,
+    sync_manifest_out: list[dict[str, Any]] | None = None,
 ) -> tuple[str, str, float]:
     tmp_dir = tempfile.mkdtemp(prefix="eduskills_hf_")
     try:
+        use_bumpers = bool(getattr(settings, "ENABLE_BRAND_BUMPERS", True))
+        intro_dur = max(0.0, float(getattr(settings, "BRAND_INTRO_SECONDS", 2.0))) if use_bumpers else 0.0
+        outro_dur = max(0.0, float(getattr(settings, "BRAND_OUTRO_SECONDS", 3.0))) if use_bumpers else 0.0
+
         pause_mp3 = os.path.join(tmp_dir, "pause.mp3")
         generate_silence_mp3(BEAT_PAUSE_SECONDS, pause_mp3)
 
         all_mp3_paths: list[str] = []
+        if intro_dur > 0:
+            intro_mp3 = os.path.join(tmp_dir, "bumper_intro.mp3")
+            generate_silence_mp3(intro_dur, intro_mp3)
+            all_mp3_paths.append(intro_mp3)
+
         scene_durations: list[float] = []
         all_beat_timings: list[list[dict[str, Any]]] = []
         scene_starts: list[float] = []
@@ -1894,13 +2415,21 @@ async def build_lesson_video_mp4(
                 mp3_path = os.path.join(tmp_dir, f"beat_{beat_counter:03d}.mp3")
                 tts_jobs.append((idx, bi, b["voice"], mp3_path))
 
+        tts_provider = (getattr(settings, "TTS_PROVIDER", "edge") or "edge").strip().lower()
+        use_maya = tts_provider == "maya" and bool((getattr(settings, "MAYA_TTS_URL", None) or "").strip())
+        active_voice_label = (
+            f"maya:{getattr(settings, 'MAYA_TTS_VOICE', 'Kayal')}" if use_maya else selected_voice
+        )
+        tts_concurrency = 1 if use_maya else 5
         logger.info(
-            "[VideoGen] Synthesizing %d voice beats across %d scenes in parallel (voice=%s)...",
+            "[VideoGen] Synthesizing %d voice beats across %d scenes (provider=%s, voice=%s, concurrency=%d)...",
             len(tts_jobs),
             len(scenes),
-            selected_voice,
+            tts_provider,
+            active_voice_label,
+            tts_concurrency,
         )
-        sem = asyncio.Semaphore(5)
+        sem = asyncio.Semaphore(tts_concurrency)
 
         async def _synth_and_probe(job: tuple[int, int, str, str]) -> tuple[int, int, str, float]:
             s_idx, b_idx, text, out_path = job
@@ -1912,7 +2441,7 @@ async def build_lesson_video_mp4(
         results = await asyncio.gather(*(_synth_and_probe(j) for j in tts_jobs))
         by_key = {(s_idx, b_idx): (out_path, dur) for s_idx, b_idx, out_path, dur in results}
 
-        global_cursor = 0.0
+        global_cursor = intro_dur
         for idx, beats in enumerate(scene_beats):
             scene_start = global_cursor
             scene_starts.append(round(scene_start, 3))
@@ -1941,13 +2470,19 @@ async def build_lesson_video_mp4(
             scene_durations.append(scene_dur)
             all_beat_timings.append(beat_timings)
 
+        if outro_dur > 0:
+            outro_mp3 = os.path.join(tmp_dir, "bumper_outro.mp3")
+            generate_silence_mp3(outro_dur, outro_mp3)
+            all_mp3_paths.append(outro_mp3)
+            global_cursor += outro_dur
+
         audio_filename = "narration.mp3"
         raw_audio = os.path.join(tmp_dir, audio_filename)
         concat_mp3_files(all_mp3_paths, raw_audio)
 
-        # Optional $0 ambient lo-fi synth pad + transition whooshes + soft beat pops
+        # Audio mix: continuous bed (opt-in) OR clean voice + intro/outro brand stings + light transition whooshes
         master_audio = raw_audio
-        if getattr(settings, "ENABLE_AUDIO_BED", True):
+        if getattr(settings, "ENABLE_AUDIO_BED", False):
             from app.services.audio_mix_service import mix_narration_with_ambience_and_sfx
 
             mixed_audio = os.path.join(tmp_dir, "narration_mixed.mp3")
@@ -1959,6 +2494,33 @@ async def build_lesson_video_mp4(
                 beat_starts=all_beat_starts,
                 tmp_dir=tmp_dir,
                 out_mp3_path=mixed_audio,
+            )
+        elif getattr(settings, "ENABLE_BRAND_AUDIO_STINGS", True):
+            from app.services.audio_mix_service import mix_intro_outro_stings_and_sfx
+
+            typing_starts: list[float] = []
+            pop_starts: list[float] = []
+            for s_idx, scene in enumerate(scenes):
+                is_term = str(scene.get("template") or "").strip().lower() == "terminal"
+                for b in all_beat_timings[s_idx]:
+                    if b.get("kind") == "item":
+                        if is_term:
+                            typing_starts.append(float(b["start"]) + 0.05)
+                        else:
+                            pop_starts.append(float(b["start"]))
+
+            mixed_audio = os.path.join(tmp_dir, "narration_stings.mp3")
+            master_audio = await asyncio.to_thread(
+                mix_intro_outro_stings_and_sfx,
+                narration_mp3=raw_audio,
+                total_duration=global_cursor,
+                intro_duration=intro_dur,
+                outro_duration=outro_dur,
+                scene_starts=scene_starts,
+                tmp_dir=tmp_dir,
+                out_mp3_path=mixed_audio,
+                typing_starts=typing_starts,
+                pop_starts=pop_starts,
             )
 
         # Path 2: Generate bespoke custom HTML/SVG/GSAP scenes in parallel (with per-scene template fallback)
@@ -1995,9 +2557,37 @@ async def build_lesson_video_mp4(
             width=settings.VIDEO_WIDTH,
             height=settings.VIDEO_HEIGHT,
             bespoke_scenes=bespoke_scenes,
+            intro_duration=intro_dur,
+            outro_duration=outro_dur,
+            next_lesson_title=next_lesson_title,
+            outro_takeaway=outro_takeaway,
         )
         index_html = os.path.join(tmp_dir, "index.html")
         Path(index_html).write_text(html_content, encoding="utf-8")
+
+        if sync_manifest_out is not None:
+            for i, scene in enumerate(scenes):
+                sync_manifest_out.append(
+                    {
+                        "scene_index": i,
+                        "template": (
+                            "bespoke"
+                            if (bespoke_scenes and i < len(bespoke_scenes) and bespoke_scenes[i])
+                            else str(scene.get("template") or "checklist")
+                        ),
+                        "start": round(scene_starts[i], 3),
+                        "duration": round(scene_durations[i], 3),
+                        "beats": [
+                            {
+                                "kind": b["kind"],
+                                "item_index": b["item_index"],
+                                "start": b["start"],
+                                "duration": b["duration"],
+                            }
+                            for b in all_beat_timings[i]
+                        ],
+                    }
+                )
 
         final_mp4 = os.path.join(tmp_dir, "lesson.mp4")
         await asyncio.to_thread(
@@ -2006,6 +2596,7 @@ async def build_lesson_video_mp4(
             master_audio,
             final_mp4,
             settings.VIDEO_FPS,
+            int(getattr(settings, "VIDEO_AUDIO_SAMPLE_RATE", 48000)),
         )
         return tmp_dir, final_mp4, global_cursor
     except Exception:

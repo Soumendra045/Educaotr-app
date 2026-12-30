@@ -38,12 +38,27 @@ class Settings(BaseSettings):
 
     # HyperFrames Video Generation (female Indian English neural voice by default)
     EDGE_TTS_VOICE: str = "en-IN-NeerjaNeural"
+    EDGE_TTS_RATE: str = "+0%"  # Base edge-tts rate (final pace controlled by TTS_SPEED below)
+    TTS_SPEED: float = 1.08  # Pitch-preserving FFmpeg atempo multiplier for BOTH Maya & edge-tts (e.g. 1.0, 1.08, 1.12)
+    # Optional Maya2-Native TTS server (e.g. Google Colab FastAPI + Cloudflare Tunnel)
+    TTS_PROVIDER: str = "edge"  # "maya" (auto-uses MAYA_TTS_URL, falls back to edge) or "edge"
+    MAYA_TTS_URL: Optional[str] = None
+    MAYA_TTS_VOICE: str = "Kayal"
+    MAYA_TTS_LANG: str = "en"
+    MAYA_TTS_TIMEOUT_SECONDS: float = 90.0
+    MAYA_FALLBACK_TO_EDGE: bool = False  # False = never silently switch to edge-tts when TTS_PROVIDER=maya
     VIDEO_WIDTH: int = 1280
     VIDEO_HEIGHT: int = 720
     VIDEO_FPS: int = 24
+    VIDEO_AUDIO_SAMPLE_RATE: int = 48000
     AUTO_QUEUE_LESSON_VIDEOS: bool = True
-    VIDEO_ENGINE_MODE: str = "bespoke"  # "bespoke" (AI-written custom scenes) or "template"
-    ENABLE_AUDIO_BED: bool = True  # Subtle FFmpeg ambient music bed + transition/beat SFX ($0)
+    VIDEO_ENGINE_MODE: str = "template"  # "template" (clean minimal Breakeven-style) or "bespoke" (AI HTML/SVG)
+    ENABLE_AUDIO_BED: bool = False  # Continuous ambient music bed (off by default to keep voice crisp)
+    ENABLE_BRAND_AUDIO_STINGS: bool = True  # Crisp intro/outro brand stings + light transition whooshes (no drone)
+    ENABLE_BRAND_BUMPERS: bool = True  # Reusable ~2s EduSkills animated intro + ~3s outro
+    BRAND_INTRO_SECONDS: float = 2.0
+    BRAND_OUTRO_SECONDS: float = 3.0
+    ENABLE_VIDEO_QA: bool = True  # Run automated ffprobe/ffmpeg blank-frame & silence QA before upload
 
     # Video Storage Backend: "s3" (default) or "gdrive"
     VIDEO_STORAGE_BACKEND: str = "s3"

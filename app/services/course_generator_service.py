@@ -325,6 +325,7 @@ Requirements:
 - Every lesson's "duration_minutes" MUST be an integer between 7 and 10 (never above 10, never below 7).
 - Mix lesson types: roughly 70% "video" lessons (explainer walkthroughs) and 30% "article" lessons (checklists, reference guides, reading).
 - Every lesson MUST have "content_type": either "video" or "article".
+- Cover every requested module/topic from the admin reference notes without dropping or replacing them.
 
 Return ONLY a JSON object with this exact shape:
 {{
@@ -384,6 +385,7 @@ Lessons to write:
 
 Requirements for EACH lesson:
 - "content_text": Well-structured Markdown (headings, bullet points, concrete academic/institutional examples, checklists or mini case study). Aim for 220 to 320 words per lesson so it fits a crisp 7-10 minute read.
+- Use only modern, non-deprecated commands/APIs (e.g. `main` not `master`, `git switch`/`git restore`) and complete runnable steps (e.g. `git add` before `git commit`).
 - "educator_tip": 1 short, practical tip showing how a faculty member can apply this immediately in class, lab, mentoring, or department work.
 - "key_takeaways": 3 to 4 crisp bullet strings.
 
@@ -408,7 +410,163 @@ Return ONLY a JSON object with this exact shape:
         timeout_seconds=120.0,
     )
     generated = result.get("lessons", [])
-    return generated if isinstance(generated, list) else []
+    if not isinstance(generated, list):
+        generated = []
+
+    # Backfill any missing or stub (< 300 chars) lessons individually so none fall back to 1-line focus text
+    by_idx: list[dict[str, Any]] = [
+        generated[i] if (i < len(generated) and isinstance(generated[i], dict)) else {}
+        for i in range(len(lessons_plan))
+    ]
+    for i, plan_item in enumerate(lessons_plan):
+        txt = str(by_idx[i].get("content_text") or "").strip()
+        if len(txt) >= 300:
+            continue
+        logger.warning(
+            "[CourseGen] Backfilling short/missing lesson %d/%d (%r, len=%d) in module %r",
+            i + 1,
+            len(lessons_plan),
+            plan_item.get("title"),
+            len(txt),
+            module_title,
+        )
+        single_prompt = f"""
+Write rich, practical, educator-focused lesson content for this SINGLE lesson.
+
+Course: {course_title}
+Level: {level}
+Module: {module_title}
+Module goal: {module_description}
+Lesson plan:
+{json.dumps(plan_item, indent=2)}
+
+Requirements:
+- "content_text": Well-structured Markdown (headings, bullets, concrete academic/team examples, mini checklist or case study). Aim for 240 to 350 words.
+- Use only modern, non-deprecated commands/APIs (e.g. `main`, `git switch`/`git restore`) and complete runnable steps (e.g. `git add` before `git commit`).
+- "educator_tip": 1 short practical tip for faculty.
+- "key_takeaways": 3 to 4 crisp bullet strings.
+
+Return ONLY a JSON object:
+{{
+  "title": "{str(plan_item.get('title') or '').replace('\"', '')}",
+  "content_text": "Markdown content...",
+  "educator_tip": "Practical tip...",
+  "key_takeaways": ["Takeaway 1", "Takeaway 2", "Takeaway 3"]
+}}
+""".strip()
+        try:
+            refilled = await call_gemini_json(
+                single_prompt,
+                purpose="module_lessons_backfill",
+                usage_collector=usage_collector,
+                temperature=0.5,
+                timeout_seconds=90.0,
+            )
+            if isinstance(refilled, dict) and len(str(refilled.get("content_text") or "").strip()) >= 200:
+                by_idx[i] = refilled
+        except Exception as exc:
+            logger.warning("[CourseGen] Backfill failed for %r: %s", plan_item.get("title"), exc)
+
+    return by_idx
+
+
+async def regenerate_single_lesson_content(
+    *,
+    course_title: str,
+    level: str,
+    module_title: str,
+    module_description: str | None,
+    lesson_title: str,
+    content_type: str = "video",
+    instructions: str | None = None,
+    usage_collector: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Regenerate rich, high-quality Markdown content, tip, and takeaways for one existing lesson."""
+    word_target = "450 to 600 words" if content_type == "article" else "260 to 360 words"
+    extra_note = f"\nSpecific admin instructions to follow:\n{instructions.strip()}\n" if instructions and instructions.strip() else ""
+    prompt = f"""
+Write rich, practical, high-quality educator-focused content for this SINGLE lesson.
+
+Course: {course_title}
+Level: {level}
+Module: {module_title}
+Module goal: {module_description or ''}
+Lesson title: {lesson_title}
+Lesson type: {content_type}
+{extra_note}
+Requirements:
+- "content_text": Well-structured Markdown (clear headings, bullet points, concrete academic/team examples, and a mini checklist or worked example). Target length: {word_target}.
+- Use ONLY current, non-deprecated APIs, commands, libraries, and standards.
+- Include at least one memorable analogy and one realistic example faculty can use directly in class or research teams.
+- "educator_tip": 1 short, actionable tip for faculty.
+- "key_takeaways": 3 to 4 crisp bullet strings.
+
+Return ONLY a JSON object with this exact shape:
+{{
+  "title": "{lesson_title.replace('\"', '')}",
+  "content_text": "Markdown content...",
+  "educator_tip": "Practical tip...",
+  "key_takeaways": ["Takeaway 1", "Takeaway 2", "Takeaway 3"]
+}}
+""".strip()
+
+    result = await call_gemini_json(
+        prompt,
+        purpose="regenerate_lesson_content",
+        usage_collector=usage_collector,
+        temperature=0.45,
+        timeout_seconds=120.0,
+    )
+    return result if isinstance(result, dict) else {}
+
+
+async def generate_module_quiz(
+    *,
+    course_title: str,
+    level: str,
+    module_title: str,
+    lesson_titles: list[str],
+    question_count: int = 3,
+    usage_collector: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Generate a crisp 3-question quick check (with answers & explanations) for one module."""
+    lessons_str = "\n".join(f"- {lt}" for lt in lesson_titles)
+    prompt = f"""
+Create {question_count} quick-check multiple-choice questions for this SINGLE module so learners immediately reinforce what they just learned.
+
+Course: {course_title}
+Level: {level}
+Module: {module_title}
+Lessons in this module:
+{lessons_str}
+
+Requirements:
+- Focus STRICTLY on the lessons in this module (not other modules).
+- Keep questions concise, practical, and unambiguous.
+- Each question must have exactly 4 distinct options and 1 clearly correct answer.
+- Include a crisp 1-2 sentence explanation for the correct answer.
+
+Return ONLY a JSON object with this exact shape:
+{{
+  "questions": [
+    {{
+      "question_text": "Question text?",
+      "options": ["Option A", "Option B", "Option C", "Option D"],
+      "correct_option_index": 0,
+      "explanation": "Why this option is correct."
+    }}
+  ]
+}}
+""".strip()
+
+    result = await call_gemini_json(
+        prompt,
+        purpose="module_quiz",
+        usage_collector=usage_collector,
+        temperature=0.4,
+    )
+    questions = result.get("questions", [])
+    return questions if isinstance(questions, list) else []
 
 
 async def generate_course_quiz(
@@ -498,12 +656,16 @@ Source notes:
 {content_snippet}
 {tip_line}
 
-HOW TO EXPLAIN (MANDATORY STORYTELLING STYLE — works for ANY subject):
-- Start with a HUMAN PROBLEM or curiosity question, never a dry textbook definition.
-- Use ONE everyday analogy BEFORE introducing technical jargon (e.g., Contacts list for DNS, Flashcards for AI, Fire drill for ISO).
+HOW TO EXPLAIN (MANDATORY NATURAL INSTRUCTOR STYLE — works for ANY subject):
+- Start with a HUMAN PROBLEM, surprising question, or practical situation — NEVER a dry definition and NEVER "Welcome back to another exciting lesson."
+- Stick to **ONE everyday analogy** consistently across the entire lesson BEFORE introducing jargon (e.g., Contacts list for DNS, Photocopy draft for Git branches, Fire drill for ISO).
+- Write like an experienced teacher talking to a colleague: short, natural, conversational sentences with practical examples and smooth transitions.
+- **STRICTLY AVOID AI cliché words/phrases:** NEVER use "unlock", "seamless", "dive into", "empower", "revolutionize", "cornerstone", "mastering", "journey", "in today's digital world", or "let's embark on a journey".
+- **ACCURACY & COMPLETE STEPS:** Use simple, everyday words and consistent naming throughout (for Git, ALWAYS use `main`, NEVER write `master`). Include EVERY step a beginner needs — for Git ALWAYS show `git add` before `git commit` (e.g., edit file -> `git add` -> `git commit`). If showing terminal output that wasn't live-executed, add `"note": "Simulated output. Values will differ on your machine."`.
+- Include **1 common mistake and how to fix it** right in the middle of the lesson.
 - Use short curiosity-question headlines whenever possible (e.g., "Who decides the order?", "Why changes take a while", "Just the address, please").
 - Pair abstract concepts with a tiny concrete example, formula, or command + output right on screen.
-- End with an actionable "Check in this order" ladder and a big-picture journey recap.
+- End with **one clear takeaway + one small practice task** learners can try immediately, inside the final recap scene.
 
 Available scene "template" types (NEVER repeat the same template back-to-back):
 1. "hook_title"      -> fields: "badge", "heading", "highlight_word", "subheading", "token_label" (optional 2-3 word pill), "narration" (3 warm spoken sentences)
@@ -528,11 +690,11 @@ Available scene "template" types (NEVER repeat the same template back-to-back):
                         fields: "heading", "highlight_word", "card_title", "token_label", "value_text", "meta_label",
                         "ring_number" (int), "ring_max" (int), "ring_unit", "ring_direction" ("down" or "up"),
                         "analogy_label", "analogy_sub", "analogy_icon", "narration" (3 spoken sentences tying metric to analogy)
-8. "terminal"        -> (macOS-style terminal with typewriter effect + GREEN HIGHLIGHTED KEY LINE + optional floating flag pill!)
+8. "terminal"        -> (large macOS-style terminal with typewriter effect + OPTIONAL REAL OUTPUT LINE + GREEN HIGHLIGHTED KEY LINE + optional floating flag pill!)
                         fields: "heading", "highlight_word", "highlight_line" (optional 0-based index of the most important line to highlight),
                         "flag_pill" (optional short key flag/keyword pill displayed below terminal e.g. "+short"),
                         "note" (optional short footnote e.g. "Sample output. Your values will differ."), "intro_voice" (1-2 short sentences),
-                        "lines": array of 3-4 objects [{{"text": "cat /etc/resolv.conf  # DNS config", "voice": "2 clear spoken sentences explaining this line"}}]
+                        "lines": array of 3-4 objects [{{"text": "git switch -c feature/intro  # create branch", "output": "optional realistic deterministic output line e.g. Switched to a new branch 'feature/intro'", "voice": "2 clear spoken sentences explaining this line and its result"}}]
 9. "step_ladder"     -> ("Check in this order" — vertical numbered circles 1-4: plain-English question left + exact command/action box right!)
                         fields: "heading", "highlight_word", "intro_voice" (1-2 short sentences),
                         "items": array of 4 objects [{{"question": "Short question (max 7 words)", "command": "short command/check/action", "voice": "2 clear spoken sentences"}}]
@@ -555,7 +717,7 @@ Strict Rules:
 - Keep every "intro_voice" to ONE short crisp sentence (max ~10 words) so visuals start popping in immediately without empty screens.
 - Keep every flow "reply" pill to 2-4 short words max (no truncation).
 - Use "terminal" (with highlight_line / flag_pill) ONLY for real CLI commands, Python/JS code, SQL queries, or config files — NEVER put plain English sentences inside a terminal.
-- Aim for ~60-85 spoken words per item/scene across the storyboard so a 9-scene lesson naturally runs ~5.5 to 6.5 minutes.
+- Aim for ~55-75 spoken words per item (and 3-4 clear spoken sentences per narration scene) so a 9-scene lesson naturally runs **4.5 to 6 minutes** — never short 2-minute summaries!
 - Every "highlight_word" MUST appear verbatim inside that scene's "heading".
 - Every "voice" and "narration" string MUST be natural, warm spoken English for a female narrator — conversational, zero fluff.
 - NEVER include markdown symbols (no **, *, ##, #, `, •, emojis) anywhere except optional "# comment" inside terminal lines.

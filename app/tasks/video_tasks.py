@@ -61,6 +61,22 @@ async def _run_lesson_video_pipeline(lesson_id: int, admin_user_id: int | None =
         educator_tip = lesson.educator_tip
         target_minutes = int(lesson.duration_minutes or 8)
         old_url = lesson.content_url
+        takeaways_list = lesson.key_takeaways if isinstance(lesson.key_takeaways, list) else []
+        outro_takeaway = str(takeaways_list[0]).strip()[:120] if takeaways_list else None
+
+        # Look up the next lesson title in the same module for the EduSkills outro bumper
+        next_lesson_row = (
+            await db.execute(
+                select(CommunityCourseLesson.title)
+                .where(
+                    CommunityCourseLesson.module_id == module.module_id,
+                    CommunityCourseLesson.sort_order > lesson.sort_order,
+                )
+                .order_by(CommunityCourseLesson.sort_order.asc())
+                .limit(1)
+            )
+        ).first()
+        next_lesson_title = next_lesson_row[0] if next_lesson_row else None
 
         lesson.video_status = "rendering"
         lesson.video_error = None
@@ -78,6 +94,25 @@ async def _run_lesson_video_pipeline(lesson_id: int, admin_user_id: int | None =
             if not creds_path or not os.path.isfile(creds_path):
                 raise RuntimeError(f"Google Drive credentials file not found: {creds_path or '(not set)'}")
 
+        # 0b. Fail fast if TTS_PROVIDER=maya and the Maya server is offline (avoids wasted Gemini cost)
+        if (getattr(settings, "TTS_PROVIDER", "edge") or "edge").strip().lower() == "maya" and not getattr(
+            settings, "MAYA_FALLBACK_TO_EDGE", False
+        ):
+            import httpx
+
+            maya_base = (getattr(settings, "MAYA_TTS_URL", None) or "").strip().rstrip("/")
+            if not maya_base:
+                raise RuntimeError("TTS_PROVIDER=maya but MAYA_TTS_URL is not set in .env.")
+            try:
+                async with httpx.AsyncClient(timeout=10.0) as client:
+                    hr = await client.get(f"{maya_base}/health")
+                    hr.raise_for_status()
+            except Exception as exc:
+                raise RuntimeError(
+                    f"Maya TTS server unreachable ({maya_base}/health: {exc}). "
+                    "Start your Colab Maya + ngrok cell, update MAYA_TTS_URL in .env, and retry."
+                )
+
         # 1. Generate storyboard + female narration script via Gemini
         logger.info("[VideoTask] START lesson_id=%d title=%r", lesson_id, lesson_title)
         scenes = await generate_lesson_video_scenes(
@@ -93,14 +128,37 @@ async def _run_lesson_video_pipeline(lesson_id: int, admin_user_id: int | None =
         if not scenes:
             raise RuntimeError("Gemini returned empty storyboard scenes.")
 
-        # 2. Synthesize female Indian English voiceover (edge-tts) + bespoke scenes + audio mix + HyperFrames MP4
+        # 2. Synthesize female Indian English voiceover (edge-tts) + bespoke scenes + bumpers + HyperFrames MP4
+        sync_manifest: list[dict] = []
         tmp_dir, mp4_path, duration_sec = await build_lesson_video_mp4(
             course_title=course_title,
             lesson_title=lesson_title,
             scenes=scenes,
             voice=settings.EDGE_TTS_VOICE,
             usage_collector=usage_records,
+            next_lesson_title=next_lesson_title,
+            outro_takeaway=outro_takeaway,
+            sync_manifest_out=sync_manifest,
         )
+
+        # 2b. Automated QA check (blank frames, stream integrity, long silence, sync alignment) before upload
+        qa_report: dict | None = None
+        if getattr(settings, "ENABLE_VIDEO_QA", True):
+            from app.services.video_qa_service import run_video_qa
+
+            use_bumpers = bool(getattr(settings, "ENABLE_BRAND_BUMPERS", True))
+            qa_report = await asyncio.to_thread(
+                run_video_qa,
+                mp4_path,
+                expected_duration=duration_sec,
+                intro_duration=float(getattr(settings, "BRAND_INTRO_SECONDS", 2.0)) if use_bumpers else 0.0,
+                outro_duration=float(getattr(settings, "BRAND_OUTRO_SECONDS", 3.0)) if use_bumpers else 0.0,
+                sync_manifest=sync_manifest,
+            )
+            if qa_report.get("warnings"):
+                logger.warning("[VideoTask] QA WARNINGS lesson_id=%d: %s", lesson_id, qa_report["warnings"])
+            if qa_report.get("status") == "fail":
+                raise RuntimeError(f"Video QA failed: {qa_report.get('errors')}")
 
         # Itemized AI cost calculation (saved to AIUsageLog AND logged clearly)
         storyboard_cost = sum(
@@ -184,6 +242,7 @@ async def _run_lesson_video_pipeline(lesson_id: int, admin_user_id: int | None =
             "storyboard_cost_usd": round(storyboard_cost, 6),
             "bespoke_scenes_cost_usd": round(bespoke_cost, 6),
             "total_ai_cost_usd": round(total_ai_cost, 6),
+            "qa_report": qa_report,
         }
     except Exception as exc:
         err_msg = str(exc)[:1000]

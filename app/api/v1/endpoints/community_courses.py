@@ -200,6 +200,16 @@ async def get_community_course_detail(
     completed_ids = _parse_completed_ids(enr.completed_step_ids) if enr else []
     completed_set = set(completed_ids)
 
+    from app.schemas.community_courses import AdminQuizQuestionResponse
+
+    mod_q_map: dict[int, list[AdminQuizQuestionResponse]] = {}
+    final_q_count = 0
+    for q in course.questions:
+        if q.module_id is not None:
+            mod_q_map.setdefault(q.module_id, []).append(AdminQuizQuestionResponse.model_validate(q))
+        else:
+            final_q_count += 1
+
     modules_resp: list[ModuleResponse] = []
     lessons_total = 0
     for mod in course.modules:
@@ -220,6 +230,7 @@ async def get_community_course_detail(
                 duration_minutes=mod.duration_minutes,
                 sort_order=mod.sort_order,
                 lessons=lessons_resp,
+                questions=mod_q_map.get(mod.module_id, []),
             )
         )
 
@@ -249,7 +260,7 @@ async def get_community_course_detail(
         is_published=course.is_published,
         modules_count=len(modules_resp),
         lessons_count=lessons_total,
-        questions_count=len(course.questions),
+        questions_count=final_q_count,
         is_enrolled=enr is not None,
         is_wishlisted=is_wishlisted,
         progress_percent=enr.progress_percent if enr else 0,
@@ -413,7 +424,10 @@ async def get_community_course_quiz(
     questions = (
         await db.execute(
             select(CommunityCourseQuestion)
-            .where(CommunityCourseQuestion.course_id == course_id)
+            .where(
+                CommunityCourseQuestion.course_id == course_id,
+                CommunityCourseQuestion.module_id.is_(None),
+            )
             .order_by(CommunityCourseQuestion.sort_order.asc())
         )
     ).scalars().all()
@@ -453,7 +467,10 @@ async def submit_community_course_quiz(
 
     questions = (
         await db.execute(
-            select(CommunityCourseQuestion).where(CommunityCourseQuestion.course_id == course_id)
+            select(CommunityCourseQuestion).where(
+                CommunityCourseQuestion.course_id == course_id,
+                CommunityCourseQuestion.module_id.is_(None),
+            )
         )
     ).scalars().all()
     if not questions:

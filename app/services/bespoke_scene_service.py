@@ -5,6 +5,7 @@ import re
 from typing import Any
 
 from app.services.course_generator_service import call_gemini_json
+from app.services.sticker_service import assign_stickers_for_scenes, build_assigned_sticker_prompt
 
 logger = logging.getLogger(__name__)
 
@@ -15,14 +16,14 @@ _FORBIDDEN_RE = re.compile(
 
 # Rotate creative layout archetypes so consecutive scenes NEVER feel like the same template
 CREATIVE_STYLES = [
-    "Custom editorial SVG diagram with hand-drawn-style curved arrows, floating callout stamps, and animated stroke paths",
-    "Interactive UI mockup (phone screen, browser window, card stack, notebook, or dashboard) transforming step by step",
-    "Big kinetic typography mixed with bold numeric/stat callouts, angled highlight pills, and animated underline strokes",
-    "Split-screen visual contrast (left side 'Before / Problem / Myth' vs right side 'After / Solution / Reality') with animated divider",
-    "Central illustrated metaphor (custom multi-layer colored SVG object like a brain, compass, library, shield, funnel, bridge, or gears) with orbiting labeled nodes",
-    "Animated timeline / vertical or winding S-curve journey with glowing milestone badges, mini notes, and a traveling dot/pill",
-    "Zoom-in spotlight layout: overview miniature on one side, magnified detail panel with pointer callouts on the other",
-    "Minimalist dark poster layout: one huge hero focal visual occupying 60% of the canvas with punchy 3-5 word annotations appearing on each beat",
+    "Cold-open visual scenario: crisp bold problem headline on the LEFT (45%) + large custom animated SVG illustration/metaphor on the RIGHT (55%) showing the real-world tension immediately (stroke-draw motion)",
+    "Full-bleed animated SVG diagram floating directly on #050507 with curved dashed arrows, progressive node reveals, and ZERO bordered cards (path-draw + traveling dot motion)",
+    "Split-screen visual contrast (left 'Before / Problem / Risk' vs right 'After / Safe / Solution') separated by a sharp vertical animated divider line (horizontal wipe motion)",
+    "Large kinetic typography poster: ONE giant bold statement or metric occupying 55% of the frame with crisp underline sweep and concise 3-4 word callout annotations (scale-reveal motion)",
+    "Evolving scenario illustration: ONE central object/document/branching graph that visibly transforms across beats (branches fork, nodes change color, edits snap in, conflicts highlight)",
+    "Realistic software interface mockup (large clean terminal, editor, diff viewer, or dashboard window) with progressive line-by-line highlights and execution output (type-in + highlight sweep)",
+    "Winding S-curve journey / timeline floating directly on black with glowing milestone circles, ample label clearance, and a moving pulse marker (progressive trace motion)",
+    "Zoom-in spotlight layout: compact overview diagram on the left connected by curved guide lines to a magnified detail view on the right (camera zoom-focus motion)",
 ]
 
 
@@ -47,6 +48,33 @@ def _validate_bespoke_payload(payload: Any) -> dict[str, str] | None:
     js_part = re.sub(r"</?script[^>]*>", "", js_part, flags=re.IGNORECASE).strip()
     # CRITICAL SAFETY: never allow CSS to permanently hide elements at opacity: 0
     css_part = re.sub(r"\bopacity\s*:\s*0(?:\.0+)?\s*;?", "", css_part, flags=re.IGNORECASE)
+    # Prevent gsap_js from leaving elements permanently dimmed/invisible (e.g. opacity: 0.2/0.3/0.4)
+    js_part = re.sub(
+        r"(\bopacity\s*:\s*)0?\.[0-3]\d?\b",
+        r"\g<1>0.72",
+        js_part,
+    )
+    # Prevent accidental tl.set(el, { opacity: 0 }) or hiding root wrapper immediately
+    js_part = re.sub(
+        r"\b(?:tl|gsap)\.set\s*\(\s*el\s*,[^)]*\)\s*;?",
+        "",
+        js_part,
+    )
+    # Prevent vertical flex wrappers from pushing heading to top and content to bottom with an empty gap
+    css_part = re.sub(
+        r"(flex-direction\s*:\s*column[^}]*?)justify-content\s*:\s*space-between",
+        r"\1justify-content: center",
+        css_part,
+        flags=re.IGNORECASE,
+    )
+    css_part = re.sub(
+        r"justify-content\s*:\s*space-between([^}]*?flex-direction\s*:\s*column)",
+        r"justify-content: center\1",
+        css_part,
+        flags=re.IGNORECASE,
+    )
+    # Strip astral-plane Unicode emojis that render as empty tofu boxes in headless Linux Chromium
+    html_part = re.sub(r"[\U0001F000-\U0001FFFF\u2600-\u27BF]+", "", html_part)
     return {"html": html_part, "css": css_part, "gsap_js": js_part}
 
 
@@ -106,6 +134,7 @@ async def generate_one_bespoke_scene(
     beat_timings: list[dict[str, Any]],
     theme: dict[str, Any],
     total_scenes: int,
+    assigned_sticker: tuple[str, str] | None = None,
     usage_collector: list[dict[str, Any]] | None = None,
 ) -> dict[str, str] | None:
     """
@@ -148,18 +177,32 @@ Color Theme (keep harmonious, high contrast on dark background):
 - success/mint: #34D399
 - white text: #F8FAFC, muted text: #CBD5E1
 
-CREATIVE DIRECTION FOR THIS SCENE (make it look genuinely CUSTOM, NOT a reusable card template!):
+CREATIVE DIRECTION FOR THIS SCENE (Pure Black Cinema — think 3Blue1Brown / Fireship / Apple Keynote Dark):
 - Visual approach: {style_hint}
 - Topic-matched animation feel: {motion_style}
-- Build rich, colorful **custom inline SVG illustrations** (characters, objects, arrows, speech bubbles, mini UI screens, charts, dials, badges — crisp geometric vector art with multiple colors and subtle depth/shadows!).
-- **NEVER leave the screen empty or top-left cramped:** fill the balanced 1280x720 canvas (centered), and show the main focal hero visual IMMEDIATELY at `t0 + 0.1s` while revealing callouts/highlights on each beat!
-- Trigger a **new meaningful visual change every 4-7 seconds** synced to `beats`!
-- Avoid generic 2x2 grids or boring stacked bullet boxes. Give the eye something fun and memorable to look at.
+- **STRICT BRAND COLOR DISCIPLINE (EduSkills Identity):** Keep the background **pure still `#050507` black** (no moving blobs or animated background gradients behind text). Use **Green (`#34D399` / `{theme["accent"]}`)** mainly for the active step / what matters *now*, **Red (`#F43F5E`)** strictly for errors/mistakes, and **Yellow (`#FACC15`)** strictly for warnings/cautions.
+- **STOP REPETITIVE CARD GRIDS (CRITICAL!):** Do NOT default to 4 rounded cards in a 2x2 grid! Float diagrams, curved SVG arrows, evolving visual metaphors, split-screen comparisons, and clean typography **directly on the pure `#050507` black canvas**. Use flat `#111114` containers (`border: 1px solid #27272A`) ONLY for actual code/terminal/UI windows — never wrap ordinary concepts in identical boxes.
+- **OPENING SCENE RULE (Scene 1):** If this is Scene 1, NEVER leave the right half empty — pair the punchy headline/question on the left with a rich animated hero SVG showing the real-world problem or scenario immediately!
+- **MOBILE-FRIENDLY TYPOGRAPHY & BIGGER DIAGRAMS:** Headlines `46px-56px` (`#FFFFFF`), body/labels at least `20px-24px` (`#E2E8F0` / `#CBD5E1`), max **3-6 words per label**, NO paragraphs, NO tiny `11-15px` descriptions. Make SVG diagrams large and bold. Keep at least **28px clearance** between SVG curves/arrows and any text label so lines never cut across titles.
+- **NO CUT-OFF COMMANDS:** Keep terminal/code lines concise (max ~46 chars per line) and style code/command text with `overflow-wrap: anywhere; max-width: 100%;` so no character is ever clipped off the right edge.
+- **VISUAL STORYTELLING & REALISM:** Show the idea *happening* visually across beats (e.g., documents forking, nodes merging, red X turning green check, command typing followed by its real output). Use realistic commands and deterministic outputs — never invent random fake hashes/errors.
+- **ANIMATION VARIETY:** Do NOT animate every element with the same pop/duration! Vary reveal speed intentionally (quick `0.25s` labels, smooth `0.55s` stroke draws, `0.45s` focal shifts, natural brief pauses between beats).
+- **NEVER leave the screen empty, dim, or top-left cramped:** fill the balanced 1280x720 canvas! Keep the headline AND main hero visual at `opacity: 1` immediately at `t0` (animate them with crisp `y`/`x`/`scale` pops and SVG line draws — do NOT fade the whole scene or headline up from `opacity: 0`!).
+- **PURE MOTION GRAPHICS ONLY:** Do NOT use any `<img>` tags or character stickers. Focus 100% on crisp, rich custom inline SVG diagrams, UI mockups, animated arrows, code/example windows, and kinetic typography.
+- **TRUE VISUAL RHYTHM (CRITICAL — NO FROZEN SLIDES!):**
+  - Tag each key visual block/step/card/line with `data-beat="0"`, `data-beat="1"`, `data-beat="2"`, etc. matching the `beats` array index!
+  - Our parent engine automatically spotlights each `[data-beat="i"]` element at its exact spoken timestamp (active pops forward & glows, others gently step back) — AND you should ALSO trigger your own SVG arrow draws, traveling dots, live counters, or state transforms on `bt(i)` so something visibly moves every **4-6 seconds**!
 - Prefix ALL CSS class names and element IDs with `s{scene_index}-` (e.g., `.s{scene_index}-hero`, `#s{scene_index}-arrow1`).
 
 STRICT TECHNICAL RULES:
 - Canvas is 1280x720; put everything inside a full-size container positioned safely with ~48px padding (NO overflow, NO clipping, NO subtitles!).
-- **NEVER write `opacity: 0` in CSS!** Keep every element visible by default and use `tl.from(...)` or `tl.fromTo(...)` so nothing can ever get stuck invisible.
+- **NEVER write `opacity: 0` in CSS or `gsap.set(..., {{ opacity: 0 }})`!** Keep every element visible by default. For entrances on inner elements use crisp `y`/`x`/`scale` movement or brief `tl.from(..., {{ opacity: 0.35 }})`, and NEVER leave any heading or card dimmed below `opacity: 0.72`.
+- **NO Unicode emojis anywhere** (Docker Linux Chromium shows them as blank boxes!). Always draw crisp inline `<svg>` icons, letters, or numbers instead.
+- **NO overlapping or clipped text/SVG:** Keep ALL cards/columns safely inside `max-width: 1120px` (NEVER overflow past right/bottom edges!), give SVG `viewBox` labels generous horizontal margin so words like `main` are never cut off, and keep `$` prompts on the SAME line as their command (`display: inline-flex; align-items: baseline; white-space: nowrap; flex-shrink: 0;`).
+- **BALANCED VERTICAL CENTERING (NO EMPTY MIDDLE GAP!):** On your outer `.s{scene_index}-wrap` container, ALWAYS use `display: flex; flex-direction: column; justify-content: center; gap: 28px;` — NEVER use `justify-content: space-between` on a full-height column (it pushes the heading to the top and leaves a huge empty black gap in the middle!).
+- **HEADLINE ACCURACY:** If your headline mentions a number (e.g. "Two", "Three", "Four"), make sure it matches the EXACT count of items rendered on screen.
+- **NO literal production labels on screen:** NEVER write text like "Scene 7", "Scene 1/9", "Beat 2", or internal template names anywhere in the visible HTML.
+- **TOP-RIGHT SAFE ZONE:** Leave the top-right `160px x 48px` corner empty for the `EDUSKILLS` watermark (do not place pills or badges there).
 - NO external URLs, NO `<img>`, NO `<script>`, NO `fetch()`, NO fonts other than system sans/monospace.
 - Use `background: transparent` on your root wrapper (the video already renders a rich themed gradient backdrop + floating particles + top progress bar behind your scene!).
 - In `gsap_js`, you have these variables & SAFE helpers already in scope:
@@ -216,6 +259,7 @@ async def generate_bespoke_scenes_batch(
     """Generate all bespoke HTML/SVG/GSAP scenes concurrently (returns None per slot on fallback)."""
     sem = asyncio.Semaphore(max(1, concurrency))
     total = len(scenes)
+    sticker_plan: list[tuple[str, str] | None] = [None] * total
 
     starts: list[float] = []
     cursor = 0.0
@@ -235,6 +279,7 @@ async def generate_bespoke_scenes_batch(
                 beat_timings=all_beat_timings[i],
                 theme=theme,
                 total_scenes=total,
+                assigned_sticker=sticker_plan[i],
                 usage_collector=usage_collector,
             )
 

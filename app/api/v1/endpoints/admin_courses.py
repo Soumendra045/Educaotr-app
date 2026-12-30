@@ -40,6 +40,7 @@ from app.services.course_generator_service import (
     generate_course_outline,
     generate_course_quiz,
     generate_module_lessons_content,
+    generate_module_quiz,
     normalize_gemini_model,
     slugify_title,
 )
@@ -95,6 +96,15 @@ def _lesson_to_response(les: CommunityCourseLesson) -> LessonResponse:
 def _build_admin_detail(course: CommunityCourse) -> AdminCourseDetailResponse:
     modules_resp: list[ModuleResponse] = []
     lessons_total = 0
+    questions_by_mod: dict[int, list[AdminQuizQuestionResponse]] = {}
+    final_questions_resp: list[AdminQuizQuestionResponse] = []
+    for q in course.questions:
+        q_resp = AdminQuizQuestionResponse.model_validate(q)
+        if q.module_id is not None:
+            questions_by_mod.setdefault(q.module_id, []).append(q_resp)
+        else:
+            final_questions_resp.append(q_resp)
+
     for mod in course.modules:
         lessons_resp = [_lesson_to_response(les) for les in mod.lessons]
         lessons_total += len(lessons_resp)
@@ -107,10 +117,11 @@ def _build_admin_detail(course: CommunityCourse) -> AdminCourseDetailResponse:
                 duration_minutes=mod.duration_minutes,
                 sort_order=mod.sort_order,
                 lessons=lessons_resp,
+                questions=questions_by_mod.get(mod.module_id, []),
             )
         )
 
-    questions_resp = [AdminQuizQuestionResponse.model_validate(q) for q in course.questions]
+    questions_resp = final_questions_resp
     return AdminCourseDetailResponse(
         course_id=course.course_id,
         course_source="community",
@@ -299,6 +310,40 @@ async def generate_course_with_gemini(
                 if initial_video_status == "queued":
                     queued_video_lesson_ids.append(lesson_obj.lesson_id)
                 total_lessons_saved += 1
+
+            # Step 2b: Generate 3 quick-check MCQs for this module
+            if payload.include_quiz and lessons_plan:
+                mod_lesson_titles = [
+                    str(lp.get("title") or "").strip()
+                    for lp in lessons_plan
+                    if str(lp.get("title") or "").strip()
+                ]
+                mod_quiz_items = await generate_module_quiz(
+                    course_title=title,
+                    level=level,
+                    module_title=mod_title,
+                    lesson_titles=mod_lesson_titles,
+                    question_count=3,
+                    usage_collector=usage_records,
+                )
+                for mq_idx, mq in enumerate(mod_quiz_items, start=1):
+                    opts = mq.get("options")
+                    if not isinstance(opts, list) or len(opts) != 4:
+                        continue
+                    c_idx = mq.get("correct_option_index", 0)
+                    if not isinstance(c_idx, int) or not (0 <= c_idx <= 3):
+                        c_idx = 0
+                    db.add(
+                        CommunityCourseQuestion(
+                            course_id=course.course_id,
+                            module_id=mod.module_id,
+                            question_text=str(mq.get("question_text", "")).strip(),
+                            options=[str(o) for o in opts],
+                            correct_option_index=c_idx,
+                            explanation=mq.get("explanation"),
+                            sort_order=mq_idx,
+                        )
+                    )
 
         # Step 3: Optional quiz generation
         questions_saved = 0
@@ -913,7 +958,7 @@ async def queue_course_videos_generation(
     return {
         "message": f"Queued {len(queued_ids)} lesson video(s) for rendering.",
         "course_id": course_id,
-        "voice": settings.EDGE_TTS_VOICE,
+        "voice": f"maya:{settings.MAYA_TTS_VOICE}" if (settings.TTS_PROVIDER or "").strip().lower() == "maya" else settings.EDGE_TTS_VOICE,
         "queued_lesson_ids": queued_ids,
     }
 
@@ -945,8 +990,82 @@ async def queue_single_lesson_video_generation(
     return {
         "message": "Lesson video queued for rendering.",
         "lesson_id": lesson_id,
-        "voice": settings.EDGE_TTS_VOICE,
+        "voice": f"maya:{settings.MAYA_TTS_VOICE}" if (settings.TTS_PROVIDER or "").strip().lower() == "maya" else settings.EDGE_TTS_VOICE,
         "video_status": "queued",
+    }
+
+
+@router.post("/lessons/{lesson_id}/regenerate-content", status_code=status.HTTP_200_OK)
+async def regenerate_lesson_content(
+    lesson_id: int,
+    instructions: str | None = Query(
+        default=None,
+        description="Optional guidance telling Gemini what to fix, expand, or emphasize in this lesson.",
+    ),
+    db: AsyncSession = Depends(get_async_db),
+    admin: User = Depends(require_admin),
+):
+    """Regenerate rich Markdown content, educator tip, and key takeaways for ONE existing lesson."""
+    from app.services.course_generator_service import regenerate_single_lesson_content
+
+    row = (
+        await db.execute(
+            select(CommunityCourseLesson, CommunityCourseModule, CommunityCourse)
+            .join(
+                CommunityCourseModule,
+                CommunityCourseModule.module_id == CommunityCourseLesson.module_id,
+            )
+            .join(
+                CommunityCourse,
+                CommunityCourse.course_id == CommunityCourseModule.course_id,
+            )
+            .where(CommunityCourseLesson.lesson_id == lesson_id)
+        )
+    ).first()
+    if not row:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Lesson not found.")
+
+    les, mod, course = row
+    usage_records: list[dict] = []
+    gen = await regenerate_single_lesson_content(
+        course_title=course.title,
+        level=course.level,
+        module_title=mod.title,
+        module_description=mod.description,
+        lesson_title=les.title,
+        content_type=les.content_type,
+        instructions=instructions,
+        usage_collector=usage_records,
+    )
+    new_text = str(gen.get("content_text") or "").strip()
+    if len(new_text) < 200:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Gemini returned insufficient content. Please retry.",
+        )
+
+    les.content_text = new_text
+    if gen.get("educator_tip"):
+        les.educator_tip = str(gen["educator_tip"]).strip()
+    if isinstance(gen.get("key_takeaways"), list) and gen["key_takeaways"]:
+        les.key_takeaways = [str(t).strip() for t in gen["key_takeaways"] if str(t).strip()]
+    les.updated_at = datetime.utcnow()
+
+    for rec in usage_records:
+        db.add(AIUsageLog(user_id=admin.user_id, course_id=course.course_id, **rec))
+    await db.commit()
+
+    total_cost = round(sum(float(r.get("total_cost_usd") or 0) for r in usage_records), 6)
+    return {
+        "message": "Lesson content regenerated successfully.",
+        "lesson_id": lesson_id,
+        "course_id": course.course_id,
+        "title": les.title,
+        "content_type": les.content_type,
+        "content_length": len(new_text),
+        "cost_usd": total_cost,
+        "educator_tip": les.educator_tip,
+        "key_takeaways": les.key_takeaways,
     }
 
 
@@ -1080,7 +1199,7 @@ async def queue_course_videos_generation(
     return {
         "message": f"Queued {len(queued_ids)} lesson video(s) for rendering.",
         "course_id": course_id,
-        "voice": settings.EDGE_TTS_VOICE,
+        "voice": f"maya:{settings.MAYA_TTS_VOICE}" if (settings.TTS_PROVIDER or "").strip().lower() == "maya" else settings.EDGE_TTS_VOICE,
         "queued_lesson_ids": queued_ids,
     }
 
@@ -1112,6 +1231,280 @@ async def queue_single_lesson_video_generation(
     return {
         "message": "Lesson video queued for rendering.",
         "lesson_id": lesson_id,
-        "voice": settings.EDGE_TTS_VOICE,
+        "voice": f"maya:{settings.MAYA_TTS_VOICE}" if (settings.TTS_PROVIDER or "").strip().lower() == "maya" else settings.EDGE_TTS_VOICE,
         "video_status": "queued",
     }
+
+
+@router.post("/lessons/{lesson_id}/regenerate-content", status_code=status.HTTP_200_OK)
+async def regenerate_lesson_content(
+    lesson_id: int,
+    instructions: str | None = Query(
+        default=None,
+        description="Optional guidance telling Gemini what to fix, expand, or emphasize in this lesson.",
+    ),
+    db: AsyncSession = Depends(get_async_db),
+    admin: User = Depends(require_admin),
+):
+    """Regenerate rich Markdown content, educator tip, and key takeaways for ONE existing lesson."""
+    from app.services.course_generator_service import regenerate_single_lesson_content
+
+    row = (
+        await db.execute(
+            select(CommunityCourseLesson, CommunityCourseModule, CommunityCourse)
+            .join(
+                CommunityCourseModule,
+                CommunityCourseModule.module_id == CommunityCourseLesson.module_id,
+            )
+            .join(
+                CommunityCourse,
+                CommunityCourse.course_id == CommunityCourseModule.course_id,
+            )
+            .where(CommunityCourseLesson.lesson_id == lesson_id)
+        )
+    ).first()
+    if not row:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Lesson not found.")
+
+    les, mod, course = row
+    usage_records: list[dict] = []
+    gen = await regenerate_single_lesson_content(
+        course_title=course.title,
+        level=course.level,
+        module_title=mod.title,
+        module_description=mod.description,
+        lesson_title=les.title,
+        content_type=les.content_type,
+        instructions=instructions,
+        usage_collector=usage_records,
+    )
+    new_text = str(gen.get("content_text") or "").strip()
+    if len(new_text) < 200:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Gemini returned insufficient content. Please retry.",
+        )
+
+    les.content_text = new_text
+    if gen.get("educator_tip"):
+        les.educator_tip = str(gen["educator_tip"]).strip()
+    if isinstance(gen.get("key_takeaways"), list) and gen["key_takeaways"]:
+        les.key_takeaways = [str(t).strip() for t in gen["key_takeaways"] if str(t).strip()]
+    les.updated_at = datetime.utcnow()
+
+    for rec in usage_records:
+        db.add(AIUsageLog(user_id=admin.user_id, course_id=course.course_id, **rec))
+    await db.commit()
+
+    total_cost = round(sum(float(r.get("total_cost_usd") or 0) for r in usage_records), 6)
+    return {
+        "message": "Lesson content regenerated successfully.",
+        "lesson_id": lesson_id,
+        "course_id": course.course_id,
+        "title": les.title,
+        "content_type": les.content_type,
+        "content_length": len(new_text),
+        "cost_usd": total_cost,
+        "educator_tip": les.educator_tip,
+        "key_takeaways": les.key_takeaways,
+    }
+
+
+@router.post("/{course_id}/regenerate", response_model=AdminCourseDetailResponse, status_code=status.HTTP_200_OK)
+async def regenerate_course_in_place(
+    course_id: int,
+    reference_notes: str | None = Query(
+        default=None,
+        description="Optional notes/modules to steer the regenerated course. If omitted, uses the existing course title/level/category.",
+    ),
+    include_quiz: bool = Query(default=True),
+    quiz_question_count: int = Query(default=10, ge=3, le=30),
+    db: AsyncSession = Depends(get_async_db),
+    admin: User = Depends(require_admin),
+):
+    """
+    Regenerate an existing DRAFT (unpublished) course IN PLACE under the SAME course_id.
+    Only course_id is required; reference_notes is optional.
+    Deletes old modules/lessons/questions (and old S3/Drive videos) before regenerating fresh content.
+    Refuses to run on published courses to protect live learner progress.
+    """
+    from app.services.gdrive import delete_from_drive
+
+    course = await _load_course_full(db, course_id)
+    if not course:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Course not found.")
+    if course.is_published:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Cannot regenerate a published course in place (would reset learner progress). Unpublish it first or regenerate individual lessons.",
+        )
+
+    # Collect old video URLs to clean up after DB commit
+    old_video_urls: list[str] = []
+    for mod in course.modules:
+        for les in mod.lessons:
+            if les.content_url:
+                old_video_urls.append(les.content_url)
+
+    usage_records: list[dict] = []
+    outline = await generate_course_outline(
+        topic=course.title,
+        level=course.level,
+        duration_hours=float(course.duration_hours or 1.0),
+        category_tag=course.category_tag or "Educator Excellence",
+        reference_notes=reference_notes,
+        usage_collector=usage_records,
+    )
+
+    new_title = str(outline.get("title") or course.title).strip()[:255]
+    modules_plan = outline.get("modules") or []
+    if not modules_plan:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="Gemini returned empty modules outline.")
+
+    # Delete existing modules (cascades lessons & module questions) and final questions
+    for q in list(course.questions):
+        await db.delete(q)
+    for mod in list(course.modules):
+        await db.delete(mod)
+    await db.flush()
+
+    # Update course metadata in place (keeps SAME course_id and slug)
+    course.title = new_title
+    course.short_description = str(outline.get("short_description") or course.short_description or "")[:500]
+    course.overview = outline.get("overview") or course.overview
+    course.learning_outcomes = outline.get("learning_outcomes") or course.learning_outcomes
+    course.skills = outline.get("skills") or course.skills
+    course.certificate_name = str(outline.get("certificate_name") or course.certificate_name or "")[:255]
+    course.ai_model = settings.GEMINI_MODEL
+    course.updated_at = datetime.utcnow()
+
+    module_titles: list[str] = []
+    for mod_idx, mod_data in enumerate(modules_plan, start=1):
+        mod_title = str(mod_data.get("title") or f"Module {mod_idx}").strip()[:255]
+        mod_desc = mod_data.get("description")
+        mod_dur = int(mod_data.get("duration_minutes") or 15)
+        module_titles.append(mod_title)
+
+        mod = CommunityCourseModule(
+            course_id=course.course_id,
+            title=mod_title,
+            description=mod_desc,
+            duration_minutes=mod_dur,
+            sort_order=mod_idx,
+        )
+        db.add(mod)
+        await db.flush()
+
+        lessons_plan = mod_data.get("lessons") or []
+        generated_lessons = []
+        if lessons_plan:
+            if mod_idx > 1:
+                await asyncio.sleep(1.0)
+            generated_lessons = await generate_module_lessons_content(
+                course_title=new_title,
+                level=course.level,
+                module_title=mod_title,
+                module_description=mod_desc or "",
+                lessons_plan=lessons_plan,
+                usage_collector=usage_records,
+            )
+
+        for les_idx, plan_item in enumerate(lessons_plan, start=1):
+            gen_item = generated_lessons[les_idx - 1] if les_idx - 1 < len(generated_lessons) else {}
+            les_title = (gen_item.get("title") or plan_item.get("title") or f"Lesson {les_idx}").replace("`", "").replace("**", "").strip()[:255]
+            les_duration = int(plan_item.get("duration_minutes") or 8)
+            les_type = str(plan_item.get("content_type") or "article").strip().lower()
+            if les_type not in ("video", "article"):
+                les_type = "article"
+            db.add(
+                CommunityCourseLesson(
+                    module_id=mod.module_id,
+                    title=les_title,
+                    content_type=les_type,
+                    content_text=gen_item.get("content_text") or plan_item.get("focus"),
+                    educator_tip=gen_item.get("educator_tip"),
+                    key_takeaways=gen_item.get("key_takeaways") or [],
+                    video_status="none",
+                    duration_minutes=les_duration,
+                    sort_order=les_idx,
+                )
+            )
+        await db.flush()
+
+        # 3-question quick check per module
+        if include_quiz and lessons_plan:
+            mod_lesson_titles = [
+                str(lp.get("title") or "").strip()
+                for lp in lessons_plan
+                if str(lp.get("title") or "").strip()
+            ]
+            mod_quiz_items = await generate_module_quiz(
+                course_title=new_title,
+                level=course.level,
+                module_title=mod_title,
+                lesson_titles=mod_lesson_titles,
+                question_count=3,
+                usage_collector=usage_records,
+            )
+            for mq_idx, mq in enumerate(mod_quiz_items, start=1):
+                opts = mq.get("options")
+                if not isinstance(opts, list) or len(opts) != 4:
+                    continue
+                c_idx = mq.get("correct_option_index", 0)
+                if not isinstance(c_idx, int) or not (0 <= c_idx <= 3):
+                    c_idx = 0
+                db.add(
+                    CommunityCourseQuestion(
+                        course_id=course.course_id,
+                        module_id=mod.module_id,
+                        question_text=str(mq.get("question_text", "")).strip(),
+                        options=[str(o) for o in opts],
+                        correct_option_index=c_idx,
+                        explanation=mq.get("explanation"),
+                        sort_order=mq_idx,
+                    )
+                )
+
+    # Final course assessment (module_id=NULL)
+    if include_quiz and module_titles:
+        quiz_items = await generate_course_quiz(
+            course_title=new_title,
+            level=course.level,
+            module_titles=module_titles,
+            question_count=quiz_question_count,
+            usage_collector=usage_records,
+        )
+        for q_idx, q in enumerate(quiz_items, start=1):
+            options = q.get("options")
+            if not isinstance(options, list) or len(options) != 4:
+                continue
+            correct_idx = q.get("correct_option_index", 0)
+            if not isinstance(correct_idx, int) or not (0 <= correct_idx <= 3):
+                correct_idx = 0
+            db.add(
+                CommunityCourseQuestion(
+                    course_id=course.course_id,
+                    question_text=str(q.get("question_text", "")).strip(),
+                    options=[str(o) for o in options],
+                    correct_option_index=correct_idx,
+                    explanation=q.get("explanation"),
+                    sort_order=q_idx,
+                )
+            )
+
+    for rec in usage_records:
+        db.add(AIUsageLog(user_id=admin.user_id, course_id=course.course_id, **rec))
+    await db.commit()
+
+    # Best-effort cleanup of old videos in S3 / Google Drive
+    for url in old_video_urls:
+        try:
+            if url.startswith("community_courses/"):
+                delete_from_s3(url)
+            elif "drive.google.com" in url:
+                await asyncio.to_thread(delete_from_drive, url)
+        except Exception:
+            pass
+
+    refreshed = await _load_course_full(db, course_id)
+    return _build_admin_detail(refreshed)

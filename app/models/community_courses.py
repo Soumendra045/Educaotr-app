@@ -152,6 +152,13 @@ class CommunityCourseQuestion(Base):
         nullable=False,
         index=True,
     )
+    # NULL = final course assessment; non-NULL = 3-question quick check for that module
+    module_id = Column(
+        Integer,
+        ForeignKey("community_course_modules.module_id", ondelete="CASCADE"),
+        nullable=True,
+        index=True,
+    )
     question_text = Column(Text, nullable=False)
     options = Column(JSON, nullable=False)  # list[str] of 4 options
     correct_option_index = Column(Integer, nullable=False)  # 0-3

@@ -102,6 +102,18 @@ class LessonResponse(BaseModel):
     is_completed: bool = False
 
 
+class AdminQuizQuestionResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    question_id: int
+    module_id: Optional[int] = None
+    question_text: str
+    options: List[str]
+    correct_option_index: int
+    explanation: Optional[str] = None
+    sort_order: int
+
+
 class ModuleResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -112,17 +124,7 @@ class ModuleResponse(BaseModel):
     duration_minutes: int
     sort_order: int
     lessons: List[LessonResponse] = []
-
-
-class AdminQuizQuestionResponse(BaseModel):
-    model_config = ConfigDict(from_attributes=True)
-
-    question_id: int
-    question_text: str
-    options: List[str]
-    correct_option_index: int
-    explanation: Optional[str] = None
-    sort_order: int
+    questions: List[AdminQuizQuestionResponse] = []
 
 
 class MemberQuizQuestionResponse(BaseModel):
