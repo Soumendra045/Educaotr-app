@@ -1,4 +1,5 @@
 import json
+import random
 from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -7,12 +8,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.api.deps import get_current_user
+from app.core.config import settings
 from app.db.session import get_async_db
 from app.models.community_courses import (
     CommunityCourse,
+    CommunityCourseAssessmentQuestion,
     CommunityCourseLesson,
     CommunityCourseModule,
     CommunityCourseQuestion,
+    CommunityCourseQuizAttempt,
 )
 from app.models.fdp_learning import FacultyCourseWishlist, FacultyLearningEnrollment
 from app.models.users import User
@@ -29,7 +33,7 @@ from app.services.s3 import generate_presigned_url
 router = APIRouter()
 
 COMMUNITY_SOURCE = "community"
-QUIZ_PASS_PERCENTAGE = 60.0
+QUIZ_PASS_PERCENTAGE = 10.0
 
 
 def _parse_completed_ids(raw: str | None) -> list[int]:
@@ -181,7 +185,7 @@ async def get_community_course_detail(
         await db.execute(
             select(FacultyLearningEnrollment).where(
                 FacultyLearningEnrollment.user_id == current_user.user_id,
-                FacultyLearningEnrollment.domain_id == course_id,
+                FacultyLearningEnrollment.course_id == course_id,
                 FacultyLearningEnrollment.course_source == COMMUNITY_SOURCE,
             )
         )
@@ -298,7 +302,7 @@ async def enroll_community_course(
         await db.execute(
             select(FacultyLearningEnrollment).where(
                 FacultyLearningEnrollment.user_id == current_user.user_id,
-                FacultyLearningEnrollment.domain_id == course_id,
+                FacultyLearningEnrollment.course_id == course_id,
                 FacultyLearningEnrollment.course_source == COMMUNITY_SOURCE,
             )
         )
@@ -315,7 +319,7 @@ async def enroll_community_course(
 
     enr = FacultyLearningEnrollment(
         user_id=current_user.user_id,
-        domain_id=course_id,
+        course_id=course_id,
         course_source=COMMUNITY_SOURCE,
         status="not_started",
         progress_percent=0,
@@ -347,7 +351,7 @@ async def complete_community_lesson(
         await db.execute(
             select(FacultyLearningEnrollment).where(
                 FacultyLearningEnrollment.user_id == current_user.user_id,
-                FacultyLearningEnrollment.domain_id == course_id,
+                FacultyLearningEnrollment.course_id == course_id,
                 FacultyLearningEnrollment.course_source == COMMUNITY_SOURCE,
             )
         )
@@ -410,7 +414,7 @@ async def get_community_course_quiz(
         await db.execute(
             select(FacultyLearningEnrollment).where(
                 FacultyLearningEnrollment.user_id == current_user.user_id,
-                FacultyLearningEnrollment.domain_id == course_id,
+                FacultyLearningEnrollment.course_id == course_id,
                 FacultyLearningEnrollment.course_source == COMMUNITY_SOURCE,
             )
         )
@@ -421,6 +425,83 @@ async def get_community_course_quiz(
             detail="Please enroll in this course before taking the quiz.",
         )
 
+    # Prefer the dedicated 100-120 Q final assessment bank (random balanced subset per learner)
+    bank_questions = (
+        await db.execute(
+            select(CommunityCourseAssessmentQuestion).where(
+                CommunityCourseAssessmentQuestion.course_source == COMMUNITY_SOURCE,
+                CommunityCourseAssessmentQuestion.course_id == course_id,
+            )
+        )
+    ).scalars().all()
+
+    if bank_questions:
+        exam_size = max(1, int(getattr(settings, "FINAL_EXAM_QUESTION_COUNT", 50)))
+        open_attempt = (
+            await db.execute(
+                select(CommunityCourseQuizAttempt)
+                .where(
+                    CommunityCourseQuizAttempt.user_id == current_user.user_id,
+                    CommunityCourseQuizAttempt.course_source == COMMUNITY_SOURCE,
+                    CommunityCourseQuizAttempt.course_id == course_id,
+                    CommunityCourseQuizAttempt.submitted_at.is_(None),
+                )
+                .order_by(CommunityCourseQuizAttempt.started_at.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+
+        bank_by_id = {q.question_id: q for q in bank_questions}
+        if open_attempt and open_attempt.assigned_question_ids:
+            chosen_ids = [qid for qid in open_attempt.assigned_question_ids if qid in bank_by_id]
+        else:
+            chosen_ids = []
+
+        if not chosen_ids:
+            # Pick evenly across modules for a balanced random set
+            by_mod: dict[int | None, list[int]] = {}
+            for q in bank_questions:
+                by_mod.setdefault(q.module_id, []).append(q.question_id)
+            for ids in by_mod.values():
+                random.shuffle(ids)
+            target = min(exam_size, len(bank_questions))
+            chosen_ids = []
+            while len(chosen_ids) < target:
+                progressed = False
+                for ids in by_mod.values():
+                    if ids and len(chosen_ids) < target:
+                        chosen_ids.append(ids.pop())
+                        progressed = True
+                if not progressed:
+                    break
+            random.shuffle(chosen_ids)
+
+            if open_attempt:
+                open_attempt.assigned_question_ids = chosen_ids
+                open_attempt.total = len(chosen_ids)
+            else:
+                db.add(
+                    CommunityCourseQuizAttempt(
+                        user_id=current_user.user_id,
+                        course_source=COMMUNITY_SOURCE,
+                        course_id=course_id,
+                        assigned_question_ids=chosen_ids,
+                        total=len(chosen_ids),
+                    )
+                )
+            await db.commit()
+
+        return [
+            MemberQuizQuestionResponse(
+                question_id=qid,
+                question_text=bank_by_id[qid].question_text,
+                options=bank_by_id[qid].options,
+                sort_order=idx,
+            )
+            for idx, qid in enumerate(chosen_ids, start=1)
+        ]
+
+    # Legacy fallback: courses using the old 10-Q final exam in community_course_questions
     questions = (
         await db.execute(
             select(CommunityCourseQuestion)
@@ -454,7 +535,7 @@ async def submit_community_course_quiz(
         await db.execute(
             select(FacultyLearningEnrollment).where(
                 FacultyLearningEnrollment.user_id == current_user.user_id,
-                FacultyLearningEnrollment.domain_id == course_id,
+                FacultyLearningEnrollment.course_id == course_id,
                 FacultyLearningEnrollment.course_source == COMMUNITY_SOURCE,
             )
         )
@@ -465,29 +546,65 @@ async def submit_community_course_quiz(
             detail="Please enroll in this course first.",
         )
 
-    questions = (
-        await db.execute(
-            select(CommunityCourseQuestion).where(
-                CommunityCourseQuestion.course_id == course_id,
-                CommunityCourseQuestion.module_id.is_(None),
-            )
-        )
-    ).scalars().all()
-    if not questions:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No quiz found for this course.")
-
-    q_map = {q.question_id: q for q in questions}
     answer_map = {a.question_id: a.selected_option_index for a in payload.answers}
 
-    correct = 0
-    for qid, q in q_map.items():
-        if answer_map.get(qid) == q.correct_option_index:
-            correct += 1
+    # Check if learner has an open attempt against the dedicated assessment bank
+    open_attempt = (
+        await db.execute(
+            select(CommunityCourseQuizAttempt)
+            .where(
+                CommunityCourseQuizAttempt.user_id == current_user.user_id,
+                CommunityCourseQuizAttempt.course_source == COMMUNITY_SOURCE,
+                CommunityCourseQuizAttempt.course_id == course_id,
+                CommunityCourseQuizAttempt.submitted_at.is_(None),
+            )
+            .order_by(CommunityCourseQuizAttempt.started_at.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
 
-    total = len(q_map)
-    score_pct = round((correct / total) * 100, 2)
-    passed = score_pct >= QUIZ_PASS_PERCENTAGE
-    grade = _grade_for_score(score_pct)
+    if open_attempt and open_attempt.assigned_question_ids:
+        assigned_ids = [int(qid) for qid in open_attempt.assigned_question_ids]
+        questions = (
+            await db.execute(
+                select(CommunityCourseAssessmentQuestion).where(
+                    CommunityCourseAssessmentQuestion.course_source == COMMUNITY_SOURCE,
+                    CommunityCourseAssessmentQuestion.course_id == course_id,
+                    CommunityCourseAssessmentQuestion.question_id.in_(assigned_ids),
+                )
+            )
+        ).scalars().all()
+        if not questions:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Assigned quiz questions not found.")
+        q_map = {q.question_id: q for q in questions}
+        correct = sum(1 for qid, q in q_map.items() if answer_map.get(qid) == q.correct_option_index)
+        total = len(q_map)
+        score_pct = round((correct / total) * 100, 2)
+        passed = score_pct >= QUIZ_PASS_PERCENTAGE
+        grade = _grade_for_score(score_pct)
+
+        open_attempt.answers = {str(k): v for k, v in answer_map.items()}
+        open_attempt.score = score_pct
+        open_attempt.total = total
+        open_attempt.passed = passed
+        open_attempt.submitted_at = datetime.utcnow()
+    else:
+        questions = (
+            await db.execute(
+                select(CommunityCourseQuestion).where(
+                    CommunityCourseQuestion.course_id == course_id,
+                    CommunityCourseQuestion.module_id.is_(None),
+                )
+            )
+        ).scalars().all()
+        if not questions:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No quiz found for this course.")
+        q_map = {q.question_id: q for q in questions}
+        correct = sum(1 for qid, q in q_map.items() if answer_map.get(qid) == q.correct_option_index)
+        total = len(q_map)
+        score_pct = round((correct / total) * 100, 2)
+        passed = score_pct >= QUIZ_PASS_PERCENTAGE
+        grade = _grade_for_score(score_pct)
 
     enr.assessment_attempts = (enr.assessment_attempts or 0) + 1
     enr.assessment_score = score_pct

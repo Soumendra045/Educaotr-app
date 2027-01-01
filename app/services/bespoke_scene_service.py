@@ -16,14 +16,14 @@ _FORBIDDEN_RE = re.compile(
 
 # Rotate creative layout archetypes so consecutive scenes NEVER feel like the same template
 CREATIVE_STYLES = [
-    "Cold-open visual scenario: crisp bold problem headline on the LEFT (45%) + large custom animated SVG illustration/metaphor on the RIGHT (55%) showing the real-world tension immediately (stroke-draw motion)",
-    "Full-bleed animated SVG diagram floating directly on #050507 with curved dashed arrows, progressive node reveals, and ZERO bordered cards (path-draw + traveling dot motion)",
-    "Split-screen visual contrast (left 'Before / Problem / Risk' vs right 'After / Safe / Solution') separated by a sharp vertical animated divider line (horizontal wipe motion)",
+    "Cold-open live packet/action scenario: clean headline on top + 2-3 iconic SVG actors (e.g., laptop -> Wi-Fi -> server, or login form -> DB) with an animated packet/token traveling across dashed lines, changing color/state from risky plaintext (red) to protected/solved (green) across beats",
+    "Persistent anchor + swapping stage: 3-4 compact pill tabs along the bottom matching the beats; as each tab lights up, the large open stage above smoothly swaps in a fresh mini-animation (e.g., sliding postcard -> sealed lock box -> arrow round-trip diagram)",
+    "Animated sequence diagram: two vertical dashed lifelines (e.g., Client vs Server) with step-by-step directional arrows drawing across, simultaneous state badges appearing on both sides, and a glowing completed zone at the bottom",
+    "Split-screen visual contrast (left 'Before / Risk' in coral red vs right 'After / Safe' in mint green) separated by a sharp vertical animated divider line (horizontal wipe motion)",
     "Large kinetic typography poster: ONE giant bold statement or metric occupying 55% of the frame with crisp underline sweep and concise 3-4 word callout annotations (scale-reveal motion)",
-    "Evolving scenario illustration: ONE central object/document/branching graph that visibly transforms across beats (branches fork, nodes change color, edits snap in, conflicts highlight)",
-    "Realistic software interface mockup (large clean terminal, editor, diff viewer, or dashboard window) with progressive line-by-line highlights and execution output (type-in + highlight sweep)",
-    "Winding S-curve journey / timeline floating directly on black with glowing milestone circles, ample label clearance, and a moving pulse marker (progressive trace motion)",
-    "Zoom-in spotlight layout: compact overview diagram on the left connected by curved guide lines to a magnified detail view on the right (camera zoom-focus motion)",
+    "Evolving scenario illustration: ONE central object/document/chain that visibly transforms across beats (old items get crisp red diagonal strikethroughs, nodes merge, edits snap in, conflicts turn green)",
+    "Live visual strip paired with terminal/code window: animated traveling tokens or a scanning magnifying glass ABOVE a realistic dark terminal/diff window with progressive line highlights and realistic simulated output BELOW",
+    "Concentric ring / radial summary build: central icon floating on #050507 with 3-4 callout cards positioned cleanly on left/right corners connected by dashed lines as matching colored rings draw around the center one by one",
 ]
 
 
@@ -185,7 +185,8 @@ CREATIVE DIRECTION FOR THIS SCENE (Pure Black Cinema — think 3Blue1Brown / Fir
 - **OPENING SCENE RULE (Scene 1):** If this is Scene 1, NEVER leave the right half empty — pair the punchy headline/question on the left with a rich animated hero SVG showing the real-world problem or scenario immediately!
 - **MOBILE-FRIENDLY TYPOGRAPHY & BIGGER DIAGRAMS:** Headlines `46px-56px` (`#FFFFFF`), body/labels at least `20px-24px` (`#E2E8F0` / `#CBD5E1`), max **3-6 words per label**, NO paragraphs, NO tiny `11-15px` descriptions. Make SVG diagrams large and bold. Keep at least **28px clearance** between SVG curves/arrows and any text label so lines never cut across titles.
 - **NO CUT-OFF COMMANDS:** Keep terminal/code lines concise (max ~46 chars per line) and style code/command text with `overflow-wrap: anywhere; max-width: 100%;` so no character is ever clipped off the right edge.
-- **VISUAL STORYTELLING & REALISM:** Show the idea *happening* visually across beats (e.g., documents forking, nodes merging, red X turning green check, command typing followed by its real output). Use realistic commands and deterministic outputs — never invent random fake hashes/errors.
+- **VISUAL STORYTELLING & REALISM:** Show the idea *happening* visually across beats (e.g., packets traveling across nodes and turning from red plaintext to green encrypted hashes, old versions getting a crisp red strikethrough X, a magnifying glass scanning packets, or bottom tabs swapping a live stage above). Use realistic commands and deterministic outputs — never invent random fake hashes/errors. If you show simulated CLI output, add a subtle dim footnote `Simulated output. Values will differ on your machine.`.
+- **SEMANTIC COLOR ACCURACY:** Use **Green (`#34D399`)** for safe/normal/valid/protected states and **Red (`#F43F5E`)** for risky/anomalous/legacy/attack states — never swap them.
 - **ANIMATION VARIETY:** Do NOT animate every element with the same pop/duration! Vary reveal speed intentionally (quick `0.25s` labels, smooth `0.55s` stroke draws, `0.45s` focal shifts, natural brief pauses between beats).
 - **NEVER leave the screen empty, dim, or top-left cramped:** fill the balanced 1280x720 canvas! Keep the headline AND main hero visual at `opacity: 1` immediately at `t0` (animate them with crisp `y`/`x`/`scale` pops and SVG line draws — do NOT fade the whole scene or headline up from `opacity: 0`!).
 - **PURE MOTION GRAPHICS ONLY:** Do NOT use any `<img>` tags or character stickers. Focus 100% on crisp, rich custom inline SVG diagrams, UI mockups, animated arrows, code/example windows, and kinetic typography.
@@ -255,11 +256,13 @@ async def generate_bespoke_scenes_batch(
     theme: dict[str, Any],
     usage_collector: list[dict[str, Any]] | None = None,
     concurrency: int = 4,
+    target_indices: list[int] | None = None,
 ) -> list[dict[str, str] | None]:
-    """Generate all bespoke HTML/SVG/GSAP scenes concurrently (returns None per slot on fallback)."""
+    """Generate bespoke HTML/SVG/GSAP scenes concurrently (returns None per slot on fallback or skipped index)."""
     sem = asyncio.Semaphore(max(1, concurrency))
     total = len(scenes)
     sticker_plan: list[tuple[str, str] | None] = [None] * total
+    selected = set(target_indices) if target_indices is not None else set(range(total))
 
     starts: list[float] = []
     cursor = 0.0
@@ -268,6 +271,8 @@ async def generate_bespoke_scenes_batch(
         cursor += float(d)
 
     async def _run(i: int) -> dict[str, str] | None:
+        if i not in selected:
+            return None
         async with sem:
             return await generate_one_bespoke_scene(
                 course_title=course_title,
@@ -284,7 +289,8 @@ async def generate_bespoke_scenes_batch(
             )
 
     logger.info(
-        "[BespokeScene] Generating %d bespoke custom scenes in parallel (concurrency=%d)...",
+        "[BespokeScene] Generating %d/%d bespoke custom scenes in parallel (concurrency=%d)...",
+        len(selected),
         total,
         concurrency,
     )

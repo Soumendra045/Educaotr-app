@@ -9,7 +9,7 @@ class FacultyLearningEnrollment(Base):
 
     enrollment_id = Column(Integer, primary_key=True, autoincrement=True)
     user_id = Column(Integer, ForeignKey("users.user_id", ondelete="CASCADE"), nullable=False, index=True)
-    domain_id = Column(Integer, nullable=False, index=True)
+    course_id = Column(Integer, nullable=False, index=True)
     course_source = Column(String(32), nullable=False, default="corporate", index=True)
 
     status = Column(

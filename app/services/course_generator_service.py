@@ -320,7 +320,7 @@ Audience level: {level}
 Requirements:
 - Tailor specifically for college/university educators (teaching, research, mentorship, accreditation, or institutional excellence).
 - If level is "beginner", use clear, jargon-free language and assume no prior knowledge.
-- Include exactly {module_count} modules totaling roughly {total_minutes} minutes.
+- Include exactly {module_count} modules totaling roughly {total_minutes} minutes (if the admin reference notes specify an exact module count, use that exact count instead).
 - Each module should have {lessons_per_module} bite-sized lessons (strictly 7 to 10 minutes each, ~{target_lessons} lessons total).
 - Every lesson's "duration_minutes" MUST be an integer between 7 and 10 (never above 10, never below 7).
 - Mix lesson types: roughly 70% "video" lessons (explainer walkthroughs) and 30% "article" lessons (checklists, reference guides, reading).
@@ -386,6 +386,7 @@ Lessons to write:
 Requirements for EACH lesson:
 - "content_text": Well-structured Markdown (headings, bullet points, concrete academic/institutional examples, checklists or mini case study). Aim for 220 to 320 words per lesson so it fits a crisp 7-10 minute read.
 - Use only modern, non-deprecated commands/APIs (e.g. `main` not `master`, `git switch`/`git restore`) and complete runnable steps (e.g. `git add` before `git commit`).
+- Avoid AI clichés such as "mastering", "seamless", "unlock", "dive into", "empower", "revolutionize", and "journey".
 - "educator_tip": 1 short, practical tip showing how a faculty member can apply this immediately in class, lab, mentoring, or department work.
 - "key_takeaways": 3 to 4 crisp bullet strings.
 
@@ -543,7 +544,7 @@ Lessons in this module:
 Requirements:
 - Focus STRICTLY on the lessons in this module (not other modules).
 - Keep questions concise, practical, and unambiguous.
-- Each question must have exactly 4 distinct options and 1 clearly correct answer.
+- Each question must have exactly 4 distinct options and 1 clearly correct answer. All 3 wrong options must be plausible technical alternatives (no joke/obvious distractors), and avoid AI clichés like "seamless" or "journey".
 - Include a crisp 1-2 sentence explanation for the correct answer.
 
 Return ONLY a JSON object with this exact shape:
@@ -590,7 +591,7 @@ Modules covered:
 Requirements:
 - Spread questions evenly across all modules.
 - Mix conceptual understanding with practical educator/institutional scenarios.
-- Each question must have exactly 4 distinct options and 1 unambiguous correct answer.
+- Each question must have exactly 4 distinct options and 1 unambiguous correct answer. All 3 wrong options must be plausible technical alternatives (no joke/obvious distractors), and avoid AI clichés like "seamless" or "journey".
 - Include a concise 1-2 sentence explanation for the correct answer.
 
 Return ONLY a JSON object with this exact shape:
@@ -616,6 +617,58 @@ Return ONLY a JSON object with this exact shape:
     return questions if isinstance(questions, list) else []
 
 
+async def generate_module_assessment_bank(
+    *,
+    course_title: str,
+    level: str,
+    module_title: str,
+    lesson_summaries: list[str],
+    question_count: int = 24,
+    usage_collector: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Generate a varied batch of final-assessment MCQs (with difficulty tags) for ONE module."""
+    lessons_str = "\n".join(f"- {ls}" for ls in lesson_summaries)
+    prompt = f"""
+Create {question_count} unique, high-quality multiple-choice exam questions for this module's final assessment bank.
+
+Course: {course_title}
+Level: {level}
+Module: {module_title}
+Lessons covered:
+{lessons_str}
+
+Requirements:
+- Spread questions evenly across ALL lessons listed above — NO duplicate or rephrased questions.
+- Mix difficulties roughly evenly: "easy" (recall), "medium" (application), "hard" (scenario/troubleshooting).
+- Use only modern, accurate commands/APIs and realistic educator/project scenarios.
+- Each question MUST have exactly 4 distinct options and 1 unambiguous correct answer. All 3 wrong options must be plausible technical alternatives (no joke/obvious distractors), and avoid AI clichés like "seamless" or "journey".
+- Include a concise 1-2 sentence explanation.
+
+Return ONLY a JSON object with this exact shape:
+{{
+  "questions": [
+    {{
+      "question_text": "Question text?",
+      "options": ["Option A", "Option B", "Option C", "Option D"],
+      "correct_option_index": 0,
+      "difficulty": "medium",
+      "explanation": "Why this option is correct."
+    }}
+  ]
+}}
+""".strip()
+
+    result = await call_gemini_json(
+        prompt,
+        purpose="final_assessment_bank",
+        usage_collector=usage_collector,
+        temperature=0.5,
+        timeout_seconds=150.0,
+    )
+    questions = result.get("questions", [])
+    return questions if isinstance(questions, list) else []
+
+
 async def generate_lesson_video_scenes(
     *,
     course_title: str,
@@ -625,6 +678,7 @@ async def generate_lesson_video_scenes(
     lesson_content: str | None = None,
     educator_tip: str | None = None,
     target_minutes: int = 6,
+    lesson_variant: int = 0,
     usage_collector: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """
@@ -643,6 +697,12 @@ async def generate_lesson_video_scenes(
 
     content_snippet = (lesson_content or "")[:3200]
     tip_line = f"\nEducator tip to weave in: {educator_tip}" if educator_tip else ""
+    variant_hints = [
+        "Prefer this visual flow for variety: hook_title -> analogy_list -> flow_diagram -> spotlight_grid -> step_ladder -> recap.",
+        "Prefer this visual flow for variety: hook_title -> segmented_value -> branch_redirect -> comparison -> callout -> recap.",
+        "Prefer this visual flow for variety: hook_title -> metric_ring -> spotlight_grid -> flow_diagram -> comparison -> recap.",
+    ]
+    variant_line = variant_hints[int(lesson_variant or 0) % len(variant_hints)]
 
     prompt = f"""
 Create a {scene_count}-scene animated motion-graphics explainer video storyboard for this educator course lesson
@@ -710,10 +770,10 @@ Available "icon" values:
 leaf, campus, shield, doc, chart, users, bulb, target, gear, check, clock, globe, cycle, book, alert, award, layers, spark, search, code, server, terminal, laptop, database, cloud, lock, key, mail, wifi, cpu, route, timer, flame, rocket, compass, eye, brain, folder, plug, puzzle, filter, scales
 
 Strict Rules:
+- **FOLLOW THIS EXACT VISUAL FLOW FOR VARIETY:** {variant_line} (Only swap a middle scene for "terminal" when showing real CLI commands, code, or SQL queries.)
 - Scene 1 MUST be "hook_title".
-- Scene 2 SHOULD be "analogy_list" or "segmented_value" (start simple with a relatable human idea!).
-- Include at least ONE "spotlight_grid" (with mini code/output if relevant) and ONE "step_ladder" ("Check in this order").
 - The FINAL scene MUST ALWAYS be "recap" (4-6 connected nodes summarizing the whole journey). Put any Educator Tip callout BEFORE the final recap.
+- Do NOT repeat the same default sequence (`analogy_list -> comparison -> terminal -> step_ladder -> callout`) across consecutive lessons in a module.
 - Keep every "intro_voice" to ONE short crisp sentence (max ~10 words) so visuals start popping in immediately without empty screens.
 - Keep every flow "reply" pill to 2-4 short words max (no truncation).
 - Use "terminal" (with highlight_line / flag_pill) ONLY for real CLI commands, Python/JS code, SQL queries, or config files — NEVER put plain English sentences inside a terminal.

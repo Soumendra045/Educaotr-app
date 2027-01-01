@@ -8,6 +8,7 @@ from sqlalchemy import (
     Enum,
     Float,
     ForeignKey,
+    Index,
     Integer,
     Numeric,
     String,
@@ -167,6 +168,52 @@ class CommunityCourseQuestion(Base):
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
 
     course = relationship("CommunityCourse", back_populates="questions")
+
+
+class CommunityCourseAssessmentQuestion(Base):
+    """Dedicated final assessment question bank (100-120 MCQs per community or corporate course)."""
+
+    __tablename__ = "community_course_assessment_questions"
+    __table_args__ = (
+        Index("ix_assessment_q_source_course", "course_source", "course_id"),
+    )
+
+    question_id = Column(Integer, primary_key=True, autoincrement=True)
+    course_source = Column(String(20), nullable=False, default="community", index=True)  # community | corporate
+    course_id = Column(Integer, nullable=False, index=True)
+    module_id = Column(Integer, nullable=True, index=True)
+    question_text = Column(Text, nullable=False)
+    options = Column(JSON, nullable=False)  # list[str] of 4 options
+    correct_option_index = Column(Integer, nullable=False)  # 0-3
+    explanation = Column(Text, nullable=True)
+    difficulty = Column(String(16), nullable=False, default="medium")  # easy | medium | hard
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+
+class CommunityCourseQuizAttempt(Base):
+    """Per-learner exam attempt locking the exact random subset (e.g. 50) of bank questions."""
+
+    __tablename__ = "community_course_quiz_attempts"
+    __table_args__ = (
+        Index("ix_quiz_attempt_user_source_course", "user_id", "course_source", "course_id"),
+    )
+
+    attempt_id = Column(Integer, primary_key=True, autoincrement=True)
+    user_id = Column(
+        Integer,
+        ForeignKey("users.user_id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    course_source = Column(String(20), nullable=False, default="community", index=True)  # community | corporate
+    course_id = Column(Integer, nullable=False, index=True)
+    assigned_question_ids = Column(JSON, nullable=False)  # list[int]
+    answers = Column(JSON, nullable=True)  # dict[str, int]
+    score = Column(Numeric(5, 2), nullable=True)
+    total = Column(Integer, nullable=False, default=50)
+    passed = Column(Boolean, nullable=True)
+    started_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    submitted_at = Column(DateTime, nullable=True)
 
 
 class AIUsageLog(Base):

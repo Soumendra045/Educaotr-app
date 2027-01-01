@@ -77,6 +77,50 @@ SVG_ICONS: dict[str, str] = {
 }
 
 
+_MODULE_PALETTES: list[dict[str, str]] = [
+    {
+        "name": "indigo",
+        "g1": "rgba(30, 44, 110, 0.78)",
+        "g2": "rgba(12, 62, 92, 0.66)",
+        "base": "#040814",
+        "accent": "#60A5FA",
+        "secondary": "#34D399",
+        "tex": "tex-dots",
+    },
+]
+
+
+def _classify_snippet_window(raw_lines: list[Any], flag_pill: str, theme: dict[str, Any]) -> tuple[str, str]:
+    """Pick an accurate window title and prompt based on actual snippet content."""
+    sample_parts: list[str] = []
+    for raw in raw_lines:
+        txt = raw.get("code") or raw.get("command") or raw.get("text") or "" if isinstance(raw, dict) else str(raw or "")
+        if txt:
+            sample_parts.append(str(txt).strip())
+    joined = "\n".join(sample_parts)
+    low = joined.lower()
+
+    # Check application code BEFORE SQL so PHP/Python snippets with SELECT strings aren't labeled sql>
+    code_markers = ("$stmt", "$pdo", "$_post", "$_get", "<?php", "->", "=>", "def ", "function ", "const ", "let ", "var ", "import ", "class ", "try {", "catch ", "return ", "console.log", "print(")
+    if any(m in low for m in code_markers) or re.search(r"\bfrom\s+[a-z0-9_.]+\s+import\b", low):
+        pill_low = (flag_pill or "").strip().lower()
+        if any(pill_low.endswith(ext) for ext in (".php", ".py", ".js", ".ts", ".java", ".go", ".cs", ".rb")):
+            return flag_pill.strip(), ""
+        return "Code", ""
+
+    sql_markers = ("select ", "insert into ", "update ", "delete from ", "create table ", "alter table ", "drop table ", "grant ", "revoke ")
+    if any(m in low for m in sql_markers):
+        return "SQL Query", "sql>"
+
+    cli_markers = ("git ", "sudo ", "openssl ", "iptables ", "curl ", "ssh ", "scp ", "aws ", "docker ", "kubectl ", "systemctl ", "chmod ", "chown ", "apt ", "pip ", "npm ", "az ", "get-", "grep ", "ls ", "cd ", "mkdir ", "cat ", "echo ", "nmap ", "trufflehog ", "wireshark ")
+    if any(m in low for m in cli_markers) or theme.get("is_cli"):
+        return "Terminal", "~$"
+
+    fallback_prompt = str(theme.get("prompt") or "")
+    fallback_title = str(theme.get("term_title") or "Example")
+    return fallback_title, fallback_prompt
+
+
 def _pick_theme(course_title: str, lesson_title: str) -> dict[str, Any]:
     """Return a rich, DISTINCT background grading + accent + prompt palette per course domain."""
     text = f"{course_title} {lesson_title}".lower()
@@ -370,6 +414,9 @@ def _render_scene_html(
     duration: float,
     beat_timings: list[dict[str, Any]],
     theme: dict[str, str],
+    is_last_in_module: bool = True,
+    lesson_variant: int = 0,
+    module_tex: str = "tex-clean",
 ) -> tuple[str, dict[str, Any]]:
     accent = theme["accent"]
     secondary = theme["secondary"]
@@ -382,33 +429,65 @@ def _render_scene_html(
         hl_color,
     )
     heading_plain = _esc(scene.get("heading") or f"Part {index + 1}")
-    token_label = _esc(scene.get("token_label") or "")
+    raw_token_label = str(scene.get("token_label") or "").strip()
+    if not is_last_in_module and re.search(r"\bmodule\b.*\bcomplete\b", raw_token_label, re.IGNORECASE):
+        raw_token_label = "Lesson Recap"
+    token_label = _esc(raw_token_label)
     note = _esc(scene.get("note") or "")
     extra_meta: dict[str, Any] = {}
 
     if tpl == "hook_title":
         badge = _esc(scene.get("badge") or "EduSkills Lesson")
         subheading = _esc(scene.get("subheading") or "")
-        body_html = f"""
+        hero_style = int(lesson_variant or 0) % 3
+        sub_html = f'<p class="be-hero-sub">{subheading}</p>' if subheading else ""
+        if hero_style == 1:
+            body_html = f"""
+        <div class="be-hero-centered anim-intro">
+          <div class="be-hero-ring"></div>
+          <div class="be-hero-pill">{badge}</div>
+          <h1 class="be-hero-title be-hero-title-center">{heading_html}</h1>
+          <div class="be-hero-bar be-hero-bar-center"></div>
+          {sub_html}
+        </div>
+        """
+        elif hero_style == 2:
+            body_html = f"""
+        <div class="be-hero-editorial anim-intro">
+          <div class="be-hero-copy be-hero-copy-ed">
+            <div class="be-hero-kicker">{badge}</div>
+            <h1 class="be-hero-title">{heading_html}</h1>
+            <div class="be-hero-bar"></div>
+            {sub_html}
+          </div>
+          <div class="be-hero-ghost-num">{index + 1:02d}</div>
+        </div>
+        """
+        else:
+            body_html = f"""
         <div class="be-hero-wrap anim-intro">
           <div class="be-hero-num">{index + 1:02d}</div>
           <div class="be-hero-copy">
             <div class="be-hero-kicker">{badge}</div>
             <h1 class="be-hero-title">{heading_html}</h1>
             <div class="be-hero-bar"></div>
-            {f'<p class="be-hero-sub">{subheading}</p>' if subheading else ''}
+            {sub_html}
           </div>
         </div>
         """
 
     elif tpl == "segmented_value":
         seg_label = _esc(scene.get("label") or "")
-        segments = [_esc(x) for x in (scene.get("segments") or [])[:5] if str(x).strip()]
+        raw_segments = [str(x).strip() for x in (scene.get("segments") or [])[:5] if str(x).strip()]
+        is_text_seg = any(len(x) > 5 for x in raw_segments)
+        segments = [_esc(x) for x in raw_segments]
         sep = _esc(scene.get("separator") or ".")
         caption = _esc(scene.get("caption") or "")
+        box_cls = "seg-box seg-box-text anim-card" if is_text_seg else "seg-box anim-card"
+        row_cls = "seg-row seg-row-nowrap"
         seg_parts = []
         for si, seg in enumerate(segments):
-            seg_parts.append(f'<div class="seg-box anim-card">{seg}</div>')
+            seg_parts.append(f'<div class="{box_cls}">{seg}</div>')
             if si < len(segments) - 1:
                 seg_parts.append(f'<div class="seg-sep anim-intro">{sep}</div>')
         body_html = f"""
@@ -417,7 +496,7 @@ def _render_scene_html(
         </div>
         <div class="seg-stage">
           {f'<div class="seg-label anim-intro">{seg_label}</div>' if seg_label else ''}
-          <div class="seg-row">{''.join(seg_parts)}</div>
+          <div class="{row_cls}">{''.join(seg_parts)}</div>
           {f'<div class="seg-caption anim-intro">{caption}</div>' if caption else ''}
         </div>
         """
@@ -631,8 +710,9 @@ def _render_scene_html(
         raw_lines = [x for x in (scene.get("lines") or [])[:5]]
         lines_html = []
         term_lines_meta: list[str] = []
-        term_prompt_str = str(theme.get("prompt") or "")
-        term_title_str = _esc(theme.get("term_title") or "Example")
+        flag_pill_raw = str(scene.get("flag_pill") or "").strip()
+        term_title_raw, term_prompt_str = _classify_snippet_window(raw_lines, flag_pill_raw, theme)
+        term_title_str = _esc(term_title_raw)
         for i, raw in enumerate(raw_lines):
             label, _, _, _ = _extract_item(raw, keep_hash=True)
             if not label:
@@ -720,15 +800,61 @@ def _render_scene_html(
                     f'<path d="M27 4L36 11L27 18" stroke="{secondary}" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>'
                     f'</svg></div>'
                 )
-        extra_meta = {"node_count": len(steps), "has_token": not wrap_two_rows, "two_row": wrap_two_rows}
+        recap_pack = int(lesson_variant or 0) % 3 if tpl == "recap" else 0
         kicker_html = '<div class="pill recap-kicker anim-intro">Key Takeaways</div>' if tpl == "recap" else ""
-        token_html = (
-            f'<div id="s{index}-token" class="token-pill floating-token"><span class="tp-dot"></span>{pill_text}</div>'
-            if not wrap_two_rows
-            else ""
-        )
-        row_cls = "flow-row flow-row-wrap" if wrap_two_rows else "flow-row"
-        body_html = f"""
+        if tpl == "recap" and recap_pack == 1:
+            tl_rows = []
+            for si, (label, _, icon_name, sub, _) in enumerate(steps):
+                sub_html = f'<div class="rt-sub">{_esc(sub)}</div>' if sub else ""
+                conn_html = '<span class="rt-line"></span>' if si < len(steps) - 1 else ""
+                tl_rows.append(
+                    f'<div class="rt-row">'
+                    f'  <div class="rt-rail"><span class="rt-dot">{si + 1}</span>{conn_html}</div>'
+                    f'  <div id="s{index}-item-{si}" class="rt-card anim-item" data-accent="{accent}">'
+                    f'    <div class="rt-icon">{_icon_svg(icon_name, accent, 22)}</div>'
+                    f'    <div class="rt-copy"><div class="rt-title">{_esc(label)}</div>{sub_html}</div>'
+                    f'  </div>'
+                    f'</div>'
+                )
+            extra_meta = {"node_count": len(steps), "has_token": False, "recap_style": "timeline"}
+            body_html = f"""
+        <div class="heading-wrap anim-head">
+          {kicker_html}
+          <h2 class="scene-heading">{heading_html}</h2>
+        </div>
+        <div class="recap-timeline">{''.join(tl_rows)}</div>
+        """
+        elif tpl == "recap" and recap_pack == 2:
+            g_cards = []
+            for si, (label, _, icon_name, sub, _) in enumerate(steps):
+                sub_html = f'<div class="rg-sub">{_esc(sub)}</div>' if sub else ""
+                g_cards.append(
+                    f'<div id="s{index}-item-{si}" class="rg-card anim-item" data-accent="{secondary if si % 2 else accent}">'
+                    f'  <div class="rg-top">'
+                    f'    <span class="rg-idx">0{si + 1}</span>'
+                    f'    <div class="rg-icon">{_icon_svg(icon_name, secondary if si % 2 else accent, 24)}</div>'
+                    f'  </div>'
+                    f'  <div class="rg-title">{_esc(label)}</div>'
+                    f'  {sub_html}'
+                    f'</div>'
+                )
+            extra_meta = {"node_count": len(steps), "has_token": False, "recap_style": "grid"}
+            body_html = f"""
+        <div class="heading-wrap anim-head">
+          {kicker_html}
+          <h2 class="scene-heading">{heading_html}</h2>
+        </div>
+        <div class="recap-grid-3">{''.join(g_cards)}</div>
+        """
+        else:
+            extra_meta = {"node_count": len(steps), "has_token": not wrap_two_rows, "two_row": wrap_two_rows}
+            token_html = (
+                f'<div id="s{index}-token" class="token-pill floating-token"><span class="tp-dot"></span>{pill_text}</div>'
+                if not wrap_two_rows
+                else ""
+            )
+            row_cls = "flow-row flow-row-wrap" if wrap_two_rows else "flow-row"
+            body_html = f"""
         <div class="heading-wrap anim-head">
           {kicker_html}
           <h2 class="scene-heading">{heading_html}</h2>
@@ -740,16 +866,50 @@ def _render_scene_html(
         """
 
     elif tpl == "comparison":
-        left_title = _esc(scene.get("left_title") or "Avoid")
-        right_title = _esc(scene.get("right_title") or "Best Practice")
+        left_raw = str(scene.get("left_title") or "Avoid")
+        right_raw = str(scene.get("right_title") or "Best Practice")
+        left_title = _esc(left_raw)
+        right_title = _esc(right_raw)
         left_rows = [r for r in (_extract_item(x) for x in (scene.get("left_items") or [])[:3]) if r[0]]
         right_rows = [r for r in (_extract_item(x) for x in (scene.get("right_items") or [])[:3]) if r[0]]
+
+        def _is_risky_side(text: str) -> bool:
+            t = text.lower()
+            risky_kw = (
+                "anomal", "avoid", "risk", "bad", "wrong", "attack", "danger",
+                "mistake", "exfil", "breach", "untrusted", "legacy", "weak",
+                "threat", "vulnerab", "issue", "problem", "error", "fail",
+                "insecure", "unsafe", "before", "compromis", "malicious",
+            )
+            return any(k in t for k in risky_kw)
+
+        def _is_safe_side(text: str) -> bool:
+            t = text.lower()
+            safe_kw = (
+                "normal", "safe", "secure", "best", "good", "right", "recommended",
+                "valid", "trusted", "allowed", "fixed", "after", "healthy", "clean",
+                "protected", "verified", "standard", "expected", "proper",
+            )
+            return any(k in t for k in safe_kw)
+
+        # Semantic color assignment: safe/normal = green (MINT), risky/anomalous = red (CORAL)
+        left_risky = _is_risky_side(left_raw)
+        right_risky = _is_risky_side(right_raw)
+        left_safe = _is_safe_side(left_raw)
+        right_safe = _is_safe_side(right_raw)
+        if (left_safe and not right_safe) or (right_risky and not left_risky):
+            left_color, right_color = MINT, CORAL
+            left_bg, right_bg = "rgba(52, 211, 153, 0.18)", "rgba(244, 63, 94, 0.18)"
+        else:
+            left_color, right_color = CORAL, MINT
+            left_bg, right_bg = "rgba(244, 63, 94, 0.18)", "rgba(52, 211, 153, 0.18)"
+
         li_idx = 0
         left_html = []
         for label, _, icon_name, _ in left_rows:
             left_html.append(
                 f'<li id="s{index}-item-{li_idx}" class="cmp-li cmp-left-li anim-item">'
-                f'<span class="li-icon li-icon-left">{_icon_svg(icon_name, "#FB7185", 20)}</span>'
+                f'<span class="li-icon" style="background:{left_bg}">{_icon_svg(icon_name, left_color, 20)}</span>'
                 f'<span>{_esc(label)}</span></li>'
             )
             li_idx += 1
@@ -757,7 +917,7 @@ def _render_scene_html(
         for label, _, icon_name, _ in right_rows:
             right_html.append(
                 f'<li id="s{index}-item-{li_idx}" class="cmp-li cmp-right-li anim-item">'
-                f'<span class="li-icon li-icon-right">{_icon_svg(icon_name, MINT, 20)}</span>'
+                f'<span class="li-icon" style="background:{right_bg}">{_icon_svg(icon_name, right_color, 20)}</span>'
                 f'<span>{_esc(label)}</span></li>'
             )
             li_idx += 1
@@ -766,11 +926,11 @@ def _render_scene_html(
           <h2 class="scene-heading">{heading_html}</h2>
         </div>
         <div class="compare-grid">
-          <div class="compare-card compare-left anim-card">
+          <div class="compare-card compare-left anim-card" style="border-top: 5px solid {left_color}">
             <h3>{left_title}</h3>
             <ul>{''.join(left_html)}</ul>
           </div>
-          <div class="compare-card compare-right anim-card">
+          <div class="compare-card compare-right anim-card" style="border-top: 5px solid {right_color}">
             <h3>{right_title}</h3>
             <ul>{''.join(right_html)}</ul>
           </div>
@@ -787,6 +947,7 @@ def _render_scene_html(
             <span>{heading_html}</span>
           </div>
           <div class="callout-big anim-intro">{highlight}</div>
+          <div class="callout-accent-bar anim-callout-bar" style="background: linear-gradient(90deg, {accent}, {secondary})"></div>
           <p class="callout-body anim-intro">{body}</p>
         </div>
         """
@@ -817,6 +978,8 @@ def _render_scene_html(
     )
     # Minimal bottom-center 2-4 word anchor pill (NOT subtitles)
     anchor_raw = (scene.get("token_label") or scene.get("highlight_word") or "").strip()
+    if not is_last_in_module and re.search(r"\bmodule\b.*\bcomplete\b", anchor_raw, re.IGNORECASE):
+        anchor_raw = "Lesson Recap"
     anchor_words = " ".join(anchor_raw.split()[:4]).upper()
     anchor_html = (
         f'<div class="anchor-pill">{_esc(anchor_words)}</div>'
@@ -827,7 +990,7 @@ def _render_scene_html(
     html_block = f"""
     <section
       id="scene-{index}"
-      class="clip scene"
+      class="clip scene {module_tex}"
       data-scene-index="{index}"
       data-start="{start:.3f}"
       data-duration="{duration:.3f}"
@@ -869,14 +1032,24 @@ def build_hyperframes_html(
     outro_duration: float = 0.0,
     next_lesson_title: str | None = None,
     outro_takeaway: str | None = None,
+    lesson_variant: int = 0,
+    is_last_in_module: bool = True,
+    module_index: int = 0,
 ) -> str:
     """Build a polished dark motion-graphics HyperFrames video supporting BOTH bespoke AI-written
     scenes (unique HTML/SVG/GSAP per scene), reusable EduSkills intro/outro bumpers,
     and graceful per-scene fallback templates."""
-    theme = _pick_theme(course_title, lesson_title)
-    accent = theme["accent"]
+    theme = dict(_pick_theme(course_title, lesson_title))
+    mod_pal = _MODULE_PALETTES[int(module_index or 0) % len(_MODULE_PALETTES)]
+    theme["accent"] = mod_pal["accent"]
+    theme["secondary"] = mod_pal["secondary"]
+    accent = mod_pal["accent"]
     accent_soft = theme["accent_soft"]
-    secondary = theme["secondary"]
+    secondary = mod_pal["secondary"]
+    mod_g1 = mod_pal["g1"]
+    mod_g2 = mod_pal["g2"]
+    mod_base = mod_pal["base"]
+    mod_tex = mod_pal["tex"]
     orb2 = theme["orb2"]
     bg1 = theme["bg1"]
     bg2 = theme["bg2"]
@@ -946,7 +1119,17 @@ def build_hyperframes_html(
                 bespoke_css_blocks.append(custom["css"])
             bespoke_js_map[idx] = custom["gsap_js"]
         else:
-            block, meta = _render_scene_html(scene, idx, cursor, dur, all_beat_timings[idx], theme)
+            block, meta = _render_scene_html(
+                scene,
+                idx,
+                cursor,
+                dur,
+                all_beat_timings[idx],
+                theme,
+                is_last_in_module=is_last_in_module,
+                lesson_variant=lesson_variant,
+                module_tex=mod_tex,
+            )
         sections.append(block)
         scene_meta.append(meta)
         cursor += dur
@@ -1018,11 +1201,41 @@ def build_hyperframes_html(
       padding: 82px 72px 78px;
       overflow: hidden;
       background:
-        radial-gradient(circle at 18% 82%, rgba(7, 68, 46, 0.72) 0%, transparent 52%),
-        radial-gradient(circle at 84% 26%, rgba(8, 55, 72, 0.65) 0%, transparent 50%),
-        #020B0D;
+        radial-gradient(circle at 18% 82%, {mod_g1} 0%, transparent 52%),
+        radial-gradient(circle at 84% 26%, {mod_g2} 0%, transparent 50%),
+        {mod_base};
       color: {TEXT_WHITE};
     }}
+    .scene.tex-dots::before,
+    .scene.tex-grid::before,
+    .scene.tex-mesh::before {{
+      content: "";
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+      opacity: 0.28;
+      z-index: 0;
+    }}
+    .scene.tex-dots::before {{
+      background-image: radial-gradient(rgba(255, 255, 255, 0.22) 1px, transparent 1px);
+      background-size: 28px 28px;
+    }}
+    .scene.tex-grid::before {{
+      background-image:
+        linear-gradient(rgba(255, 255, 255, 0.08) 1px, transparent 1px),
+        linear-gradient(90deg, rgba(255, 255, 255, 0.08) 1px, transparent 1px);
+      background-size: 44px 44px;
+    }}
+    .scene.tex-mesh::before {{
+      background-image: repeating-linear-gradient(
+        -45deg,
+        rgba(255, 255, 255, 0.05) 0,
+        rgba(255, 255, 255, 0.05) 1px,
+        transparent 1px,
+        transparent 28px
+      );
+    }}
+    .scene > * {{ position: relative; z-index: 1; }}
     /* Minimal Breakeven-inspired chapter chip + anchor pill */
     .chapter-chip {{
       position: absolute;
@@ -1127,6 +1340,57 @@ def build_hyperframes_html(
       max-width: 680px;
       margin-top: 4px;
     }}
+    .be-hero-centered {{
+      position: relative;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      text-align: center;
+      gap: 16px;
+      max-width: 920px;
+      margin: 0 auto;
+    }}
+    .be-hero-ring {{
+      position: absolute;
+      width: 440px;
+      height: 440px;
+      border-radius: 50%;
+      border: 1.5px solid {accent}33;
+      box-shadow: 0 0 80px {accent}1A inset;
+      pointer-events: none;
+    }}
+    .be-hero-pill {{
+      padding: 7px 18px;
+      border-radius: 999px;
+      border: 1.5px solid {accent}66;
+      background: {accent}18;
+      color: {accent};
+      font-size: 13px;
+      font-weight: 800;
+      letter-spacing: 0.14em;
+      text-transform: uppercase;
+    }}
+    .be-hero-title-center {{ font-size: 56px; }}
+    .be-hero-bar-center {{ margin: 4px auto 0; background: {accent}; }}
+    .be-hero-editorial {{
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 40px;
+      max-width: 1020px;
+      margin: 0 auto;
+      width: 100%;
+    }}
+    .be-hero-copy-ed {{ max-width: 720px; }}
+    .be-hero-ghost-num {{
+      font-size: 190px;
+      font-weight: 900;
+      line-height: 0.9;
+      color: transparent;
+      -webkit-text-stroke: 3px {accent}66;
+      user-select: none;
+      flex-shrink: 0;
+    }}
     .bg-tex {{ position: absolute; inset: 0; pointer-events: none; opacity: 0.22; }}
     .tex-dots {{ background-image: radial-gradient(rgba(255,255,255,0.22) 1px, transparent 1px); background-size: 32px 32px; }}
     .tex-grid {{ background-image: linear-gradient(rgba(255,255,255,0.06) 1px, transparent 1px), linear-gradient(90deg, rgba(255,255,255,0.06) 1px, transparent 1px); background-size: 56px 56px; }}
@@ -1175,7 +1439,8 @@ def build_hyperframes_html(
     /* Segmented Value Breakdown ([190].[105].[176].[247]) */
     .seg-stage {{ display: flex; flex-direction: column; align-items: center; gap: 24px; margin-top: 12px; }}
     .seg-label {{ font-size: 20px; font-weight: 600; color: {TEXT_MUTED}; letter-spacing: 0.03em; }}
-    .seg-row {{ display: flex; align-items: center; justify-content: center; gap: 14px; flex-wrap: wrap; }}
+    .seg-row {{ display: flex; align-items: stretch; justify-content: center; gap: 14px; flex-wrap: nowrap; width: 100%; max-width: 1120px; }}
+    .seg-row-nowrap {{ flex-wrap: nowrap; }}
     .seg-box {{
       min-width: 158px;
       padding: 32px 30px;
@@ -1187,9 +1452,22 @@ def build_hyperframes_html(
       font-size: 48px;
       font-weight: 900;
       text-align: center;
+      display: flex;
+      align-items: center;
+      justify-content: center;
       box-shadow: 0 18px 40px rgba(0, 0, 0, 0.45);
     }}
-    .seg-sep {{ font-size: 42px; font-weight: 900; color: {accent}; }}
+    .seg-box-text {{
+      min-width: 0;
+      flex: 1 1 0;
+      max-width: 310px;
+      padding: 24px 20px;
+      font-size: 28px;
+      line-height: 1.25;
+      font-weight: 800;
+      word-break: break-word;
+    }}
+    .seg-sep {{ display: flex; align-items: center; flex-shrink: 0; font-size: 38px; font-weight: 900; color: {accent}; }}
     .seg-caption {{ font-size: 22px; color: {TEXT_MUTED}; text-align: center; max-width: 820px; }}
 
     /* Analogy List (Contacts-style UI Card) */
@@ -1435,6 +1713,87 @@ def build_hyperframes_html(
       text-transform: uppercase;
     }}
     .recap-kicker {{ margin-bottom: 4px; }}
+    /* Pack B Recap: Vertical stepped timeline */
+    .recap-timeline {{
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      max-width: 920px;
+      width: 100%;
+      margin: 10px auto 0;
+    }}
+    .rt-row {{ display: flex; align-items: stretch; gap: 18px; }}
+    .rt-rail {{ display: flex; flex-direction: column; align-items: center; width: 40px; flex-shrink: 0; }}
+    .rt-dot {{
+      width: 34px;
+      height: 34px;
+      border-radius: 50%;
+      background: {accent};
+      color: #020B0D;
+      font-size: 15px;
+      font-weight: 900;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }}
+    .rt-line {{ width: 2px; flex: 1; background: linear-gradient(180deg, {accent}88, {accent}22); margin-top: 4px; }}
+    .rt-card {{
+      flex: 1;
+      display: flex;
+      align-items: center;
+      gap: 16px;
+      padding: 15px 22px;
+      border-radius: 14px;
+      background: {CARD_BG};
+      border: 1.5px solid rgba(148, 163, 184, 0.24);
+      box-shadow: 0 12px 26px rgba(0, 0, 0, 0.35);
+    }}
+    .rt-icon {{
+      width: 40px;
+      height: 40px;
+      border-radius: 10px;
+      background: {accent}1F;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }}
+    .rt-copy {{ display: flex; flex-direction: column; gap: 2px; }}
+    .rt-title {{ font-size: 20px; font-weight: 800; color: {TEXT_WHITE}; }}
+    .rt-sub {{ font-size: 15px; color: {TEXT_MUTED}; }}
+    /* Pack C Recap: 3-column summary card grid */
+    .recap-grid-3 {{
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 18px;
+      max-width: 1080px;
+      width: 100%;
+      margin: 14px auto 0;
+    }}
+    .rg-card {{
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      padding: 24px 22px;
+      border-radius: 18px;
+      background: {CARD_BG};
+      border: 1.5px solid rgba(148, 163, 184, 0.26);
+      box-shadow: 0 14px 32px rgba(0, 0, 0, 0.38);
+    }}
+    .rg-top {{ display: flex; align-items: center; justify-content: space-between; }}
+    .rg-idx {{ font-size: 14px; font-weight: 900; letter-spacing: 0.1em; color: {accent}; }}
+    .rg-icon {{
+      width: 42px;
+      height: 42px;
+      border-radius: 12px;
+      background: rgba(255, 255, 255, 0.06);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }}
+    .rg-title {{ font-size: 21px; font-weight: 800; color: {TEXT_WHITE}; line-height: 1.25; }}
+    .rg-sub {{ font-size: 15px; color: {TEXT_MUTED}; line-height: 1.35; }}
     .hero-title {{ font-size: 56px; font-weight: 800; line-height: 1.16; letter-spacing: -0.025em; color: {TEXT_WHITE}; }}
     .hero-sub {{ font-size: 25px; line-height: 1.46; color: {TEXT_MUTED}; max-width: 880px; }}
 
@@ -1577,6 +1936,14 @@ def build_hyperframes_html(
     .flow-sub {{ font-size: 17px; color: {TEXT_MUTED}; }}
     .flow-arrow {{ display: flex; align-items: center; justify-content: center; flex-shrink: 0; }}
 
+    .callout-accent-bar {{
+      height: 4px;
+      width: 100%;
+      max-width: 560px;
+      border-radius: 999px;
+      margin: 14px 0 18px 0;
+      transform-origin: left center;
+    }}
     /* Comparison */
     .compare-grid {{ display: grid; grid-template-columns: 1fr 1fr; gap: 26px; margin-top: 4px; }}
     .compare-card {{
@@ -1758,9 +2125,9 @@ def build_hyperframes_html(
       align-items: center;
       justify-content: center;
       background:
-        radial-gradient(circle at 18% 82%, rgba(7, 68, 46, 0.72) 0%, transparent 52%),
-        radial-gradient(circle at 84% 26%, rgba(8, 55, 72, 0.65) 0%, transparent 50%),
-        #020B0D;
+        radial-gradient(circle at 18% 82%, {mod_g1} 0%, transparent 52%),
+        radial-gradient(circle at 84% 26%, {mod_g2} 0%, transparent 50%),
+        {mod_base};
       overflow: hidden;
     }}
     .bumper-glow {{
@@ -1857,6 +2224,8 @@ def build_hyperframes_html(
       if (typeof gsap === "undefined") return;
       const meta = {meta_json};
       const accent = "{accent}";
+      const lessonVariant = {int(lesson_variant or 0)};
+      const animPack = lessonVariant % 3; // 0: Clean Slide, 1: Dynamic Wipe, 2: Focus Zoom
       const tl = gsap.timeline({{ paused: true }});
 
       const totalDur = {total_duration:.3f};
@@ -1903,22 +2272,62 @@ def build_hyperframes_html(
         const tEnd = t0 + dur;
         const inner = el.querySelector(".scene-inner");
 
-        // Crisp fast fade-in / fade-out (Scene 0 starts fully visible immediately when no intro bumper!)
+        // Varied motion preset per lesson & scene so consecutive lessons feel distinct
+        const mStyle = (lessonVariant * 2 + s.index) % 4;
+        const innerStart =
+          mStyle === 0 ? {{ scale: 0.99, x: 0 }} :
+          mStyle === 1 ? {{ scale: 1.01, x: 14 }} :
+          mStyle === 2 ? {{ scale: 1.022, x: 0 }} :
+                         {{ scale: 1.01, x: -14 }};
+        const innerEnd =
+          mStyle === 0 ? {{ scale: 1.018, x: 0 }} :
+          mStyle === 1 ? {{ scale: 1.01, x: -14 }} :
+          mStyle === 2 ? {{ scale: 0.994, x: 0 }} :
+                         {{ scale: 1.01, x: 14 }};
+
+        // Distinct scene transition per Animation Pack (clearly noticeable between Lesson 1, 2, 3!)
         if (s.index === 0 && introDur <= 0) {{
           tl.set(el, {{ opacity: 1 }}, 0);
+        }} else if (animPack === 0) {{
+          // Pack A: Crisp horizontal card-deck slide
+          tl.fromTo(
+            el,
+            {{ opacity: 0, x: 90, scale: 0.99 }},
+            {{ opacity: 1, x: 0, scale: 1, duration: 0.42, ease: "power3.out" }},
+            t0
+          );
+        }} else if (animPack === 1) {{
+          // Pack B: Dynamic horizontal curtain wipe
+          tl.fromTo(
+            el,
+            {{ opacity: 1, clipPath: "inset(0 100% 0 0)" }},
+            {{ opacity: 1, clipPath: "inset(0 0% 0 0)", duration: 0.48, ease: "power3.inOut" }},
+            t0
+          );
         }} else {{
-          tl.fromTo(el, {{ opacity: 0 }}, {{ opacity: 1, duration: 0.2, ease: "power2.out" }}, t0);
+          // Pack C: Focus zoom-through push
+          tl.fromTo(
+            el,
+            {{ opacity: 0, scale: 1.12 }},
+            {{ opacity: 1, scale: 1, duration: 0.44, ease: "power3.out" }},
+            t0
+          );
         }}
         if (dur > 1.2) {{
-          tl.to(el, {{ opacity: 0, duration: 0.15, ease: "power2.in", immediateRender: false }}, Math.max(t0 + 0.3, tEnd - 0.15));
+          const exitProps =
+            animPack === 0 ? {{ opacity: 0, x: -48, duration: 0.22, ease: "power2.in", immediateRender: false }} :
+            animPack === 2 ? {{ opacity: 0, scale: 0.94, duration: 0.22, ease: "power2.in", immediateRender: false }} :
+                             {{ opacity: 0, duration: 0.20, ease: "power2.in", immediateRender: false }};
+          tl.to(el, exitProps, Math.max(t0 + 0.35, tEnd - 0.26));
         }}
 
-        // Gentle camera drift & ambient orb / particle float
-        if (inner) tl.fromTo(inner, {{ scale: 0.99 }}, {{ scale: 1.018, duration: dur, ease: "none" }}, t0);
+        // Gentle varied camera drift & ambient orb / particle float
+        if (inner) tl.fromTo(inner, innerStart, {{ ...innerEnd, duration: dur, ease: "none" }}, t0);
         const orb1 = el.querySelector(".bg-orb-1");
         const orb2 = el.querySelector(".bg-orb-2");
-        if (orb1) tl.fromTo(orb1, {{ x: 0, y: 0 }}, {{ x: -60, y: 40, duration: dur, ease: "none" }}, t0);
-        if (orb2) tl.fromTo(orb2, {{ x: 0, y: 0 }}, {{ x: 52, y: -36, duration: dur, ease: "none" }}, t0);
+        const orbDir = lessonVariant % 2 === 0 ? 1 : -1;
+        if (orb1) tl.fromTo(orb1, {{ x: 0, y: 0 }}, {{ x: -60 * orbDir, y: 40 * (mStyle % 2 === 0 ? 1 : -1), duration: dur, ease: "none" }}, t0);
+        if (orb2) tl.fromTo(orb2, {{ x: 0, y: 0 }}, {{ x: 52 * orbDir, y: -36 * (mStyle % 2 === 0 ? 1 : -1), duration: dur, ease: "none" }}, t0);
         el.querySelectorAll(".pt").forEach((pt, pi) => {{
           const dy = (pi % 2 === 0 ? -1 : 1) * (18 + (pi % 4) * 8);
           const dx = (pi % 3 === 0 ? 1 : -1) * (10 + (pi % 3) * 6);
@@ -1996,14 +2405,47 @@ def build_hyperframes_html(
           return;
         }}
 
-        // Heading & intro reveals
+        // Varied heading, intro & card reveals based on mStyle
         const head = el.querySelector(".anim-head");
-        if (head) tl.fromTo(head, {{ opacity: 0, x: -24 }}, {{ opacity: 1, x: 0, duration: 0.45, ease: "power3.out" }}, t0 + 0.08);
+        if (head) {{
+          const hFrom =
+            mStyle === 0 ? {{ opacity: 0, x: -24 }} :
+            mStyle === 1 ? {{ opacity: 0, y: -18 }} :
+            mStyle === 2 ? {{ opacity: 0, x: 24 }} :
+                           {{ opacity: 0, scale: 0.95 }};
+          tl.fromTo(head, hFrom, {{ opacity: 1, x: 0, y: 0, scale: 1, duration: 0.45, ease: "power3.out" }}, t0 + 0.08);
+        }}
         el.querySelectorAll(".anim-intro").forEach((introEl, ii) => {{
-          tl.fromTo(introEl, {{ opacity: 0, y: 18 }}, {{ opacity: 1, y: 0, duration: 0.45, ease: "power3.out" }}, t0 + 0.14 + ii * 0.16);
+          const iFrom =
+            mStyle === 1 ? {{ opacity: 0, x: -20 }} :
+            mStyle === 3 ? {{ opacity: 0, x: 20 }} :
+                           {{ opacity: 0, y: 18 }};
+          tl.fromTo(introEl, iFrom, {{ opacity: 1, x: 0, y: 0, duration: 0.45, ease: "power3.out" }}, t0 + 0.14 + ii * 0.16);
         }});
-        el.querySelectorAll(".anim-card").forEach((card, ci) => {{
-          tl.fromTo(card, {{ opacity: 0, y: 22, scale: 0.97 }}, {{ opacity: 1, y: 0, scale: 1, duration: 0.45, ease: "power3.out" }}, t0 + 0.18 + ci * 0.16);
+        el.querySelectorAll(".anim-callout-bar").forEach((barEl) => {{
+          tl.fromTo(
+            barEl,
+            {{ scaleX: 0, opacity: 0.6 }},
+            {{ scaleX: 1, opacity: 1, duration: Math.min(2.4, Math.max(0.8, dur * 0.45)), ease: "power2.out" }},
+            t0 + 0.35
+          );
+        }});
+        const cards = el.querySelectorAll(".anim-card");
+        cards.forEach((card, ci) => {{
+          let cFrom;
+          if (s.template === "comparison" && cards.length >= 2) {{
+            cFrom = ci === 0 ? {{ opacity: 0, x: -36, scale: 0.97 }} : {{ opacity: 0, x: 36, scale: 0.97 }};
+          }} else if (mStyle === 1) {{
+            cFrom = {{ opacity: 0, x: 28, scale: 0.98 }};
+          }} else if (mStyle === 2) {{
+            cFrom = {{ opacity: 0, scale: 0.9 }};
+          }} else if (mStyle === 3) {{
+            cFrom = {{ opacity: 0, x: -28, scale: 0.98 }};
+          }} else {{
+            cFrom = {{ opacity: 0, y: 22, scale: 0.97 }};
+          }}
+          const cEase = mStyle === 2 ? "back.out(1.25)" : "power3.out";
+          tl.fromTo(card, cFrom, {{ opacity: 1, x: 0, y: 0, scale: 1, duration: 0.45, ease: cEase }}, t0 + 0.18 + ci * 0.16);
         }});
 
         // Template-specific initial states
@@ -2050,11 +2492,19 @@ def build_hyperframes_html(
           // Never show an empty terminal window during intro_voice!
           const firstEntry = document.getElementById(`s${{s.index}}-item-0`);
           el.querySelectorAll(".anim-item").forEach((it, idx) => {{
-            gsap.set(it, {{ opacity: idx === 0 ? 0.55 : 0, y: idx === 0 ? 0 : 12 }});
+            gsap.set(it, {{ opacity: idx === 0 ? 0.72 : 0, y: idx === 0 ? 0 : 12 }});
           }});
           if (firstEntry) {{
-            tl.to(firstEntry, {{ opacity: 0.85, duration: 0.25, ease: "power2.out" }}, t0 + 0.2);
+            const firstOut = firstEntry.querySelector(".term-output");
+            if (firstOut) gsap.set(firstOut, {{ opacity: 0, y: 4 }});
+            tl.to(firstEntry, {{ opacity: 0.9, duration: 0.25, ease: "power2.out" }}, t0 + 0.2);
           }}
+        }} else if (s.template === "step_ladder") {{
+          // Never leave bare step numbers floating beside empty black space!
+          el.querySelectorAll(".anim-item").forEach((it, idx) => {{
+            gsap.set(it, {{ opacity: idx === 0 ? 0.48 : 0.14, y: idx === 0 ? 0 : 14 }});
+          }});
+          el.querySelectorAll(".lad-num").forEach((ln, idx) => gsap.set(ln, {{ opacity: idx === 0 ? 0.65 : 0.28, scale: idx === 0 ? 0.95 : 0.85 }}));
         }} else {{
           el.querySelectorAll(".anim-item").forEach((it) => gsap.set(it, {{ opacity: 0, y: 16 }}));
           el.querySelectorAll(".flow-arrow").forEach((arr) => gsap.set(arr, {{ opacity: 0, x: -12 }}));
@@ -2076,10 +2526,13 @@ def build_hyperframes_html(
             const itemAccent = (itemEl && itemEl.getAttribute("data-accent")) || accent;
 
             if (activeItem) {{
-              if (s.template === "spotlight_grid") {{
-                tl.to(activeItem, {{ scale: 1, borderColor: "rgba(148,163,184,0.28)", boxShadow: "0 10px 24px rgba(0,0,0,0.3)", duration: 0.28 }}, bt);
+              if (animPack === 2) {{
+                // Pack C: Spotlight focus dims previous item sharply so the active one pops
+                tl.to(activeItem, {{ opacity: 0.45, scale: 0.97, y: 0, borderColor: "rgba(148,163,184,0.2)", boxShadow: "0 6px 16px rgba(0,0,0,0.25)", duration: 0.3 }}, bt);
+              }} else if (s.template === "spotlight_grid") {{
+                tl.to(activeItem, {{ scale: 1, y: 0, borderColor: "rgba(148,163,184,0.28)", boxShadow: "0 10px 24px rgba(0,0,0,0.3)", duration: 0.28 }}, bt);
               }} else {{
-                tl.to(activeItem, {{ scale: 1, borderColor: "rgba(148,163,184,0.24)", boxShadow: "0 10px 24px rgba(0,0,0,0.3)", duration: 0.28 }}, bt);
+                tl.to(activeItem, {{ scale: 1, y: 0, borderColor: "rgba(148,163,184,0.24)", boxShadow: "0 10px 24px rgba(0,0,0,0.3)", duration: 0.28 }}, bt);
               }}
             }}
 
@@ -2149,12 +2602,15 @@ def build_hyperframes_html(
               }}
               activeItem = itemEl;
             }} else if (itemEl) {{
-              tl.fromTo(
-                itemEl,
-                {{ opacity: 0, y: 16, scale: 0.97 }},
-                {{ opacity: 1, y: 0, scale: 1.025, borderColor: itemAccent, boxShadow: `0 0 0 2px ${{itemAccent}}, 0 0 24px ${{itemAccent}}40`, duration: 0.4, ease: "back.out(1.2)" }},
-                bt
-              );
+              const itemFrom =
+                animPack === 0 ? {{ opacity: 0, x: -36, y: 0, scale: 0.97 }} :
+                animPack === 1 ? {{ opacity: 0, clipPath: "inset(0 100% 0 0)", scale: 1 }} :
+                                 {{ opacity: 0, scale: 0.86, y: 12 }};
+              const itemTo =
+                animPack === 0 ? {{ opacity: 1, x: 0, y: -4, scale: 1.03, borderColor: itemAccent, boxShadow: `0 0 0 2px ${{itemAccent}}, 0 0 26px ${{itemAccent}}44`, duration: 0.42, ease: "power3.out" }} :
+                animPack === 1 ? {{ opacity: 1, clipPath: "inset(0 0% 0 0)", scale: 1.02, borderColor: itemAccent, boxShadow: `0 0 0 2px ${{itemAccent}}, 0 0 30px ${{itemAccent}}55`, duration: 0.46, ease: "power3.inOut" }} :
+                                 {{ opacity: 1, scale: 1.05, y: 0, borderColor: itemAccent, boxShadow: `0 0 0 2.5px ${{itemAccent}}, 0 0 34px ${{itemAccent}}55`, duration: 0.44, ease: "back.out(1.35)" }};
+              tl.fromTo(itemEl, itemFrom, itemTo, bt);
               activeItem = itemEl;
 
               // Hop yellow token pill above the active flow/recap node
@@ -2383,6 +2839,9 @@ async def build_lesson_video_mp4(
     next_lesson_title: str | None = None,
     outro_takeaway: str | None = None,
     sync_manifest_out: list[dict[str, Any]] | None = None,
+    lesson_variant: int = 0,
+    is_last_in_module: bool = True,
+    module_index: int = 0,
 ) -> tuple[str, str, float]:
     tmp_dir = tempfile.mkdtemp(prefix="eduskills_hf_")
     try:
@@ -2524,10 +2983,34 @@ async def build_lesson_video_mp4(
             )
 
         # Path 2: Generate bespoke custom HTML/SVG/GSAP scenes in parallel (with per-scene template fallback)
+        # "hybrid" (default): bespoke only for Scene 0 hook + up to 2 high-impact concept/story scenes
+        # "bespoke": bespoke for every scene
+        # "template": 100% deterministic templates
         bespoke_scenes: list[dict[str, str] | None] | None = None
-        engine_mode = (getattr(settings, "VIDEO_ENGINE_MODE", "bespoke") or "bespoke").strip().lower()
-        if engine_mode == "bespoke":
+        engine_mode = (getattr(settings, "VIDEO_ENGINE_MODE", "hybrid") or "hybrid").strip().lower()
+        if engine_mode in ("bespoke", "hybrid"):
             from app.services.bespoke_scene_service import generate_bespoke_scenes_batch
+
+            target_indices: list[int] | None = None
+            if engine_mode == "hybrid" and scenes:
+                picked: list[int] = [0]
+                structured_tpls = {"terminal", "checklist", "recap", "comparison"}
+                priority_tpls = {"callout", "analogy", "branch", "case_study", "diagram", "concept", "flow", "hero"}
+                # First pass: prioritize non-structured storytelling scenes
+                for i in range(1, len(scenes)):
+                    if len(picked) >= 3:
+                        break
+                    tpl_name = str(scenes[i].get("template") or "").strip().lower()
+                    if tpl_name in priority_tpls:
+                        picked.append(i)
+                # Second pass: fill up to 3 with any remaining non-structured scene
+                for i in range(1, len(scenes)):
+                    if len(picked) >= 3:
+                        break
+                    tpl_name = str(scenes[i].get("template") or "").strip().lower()
+                    if i not in picked and tpl_name not in structured_tpls:
+                        picked.append(i)
+                target_indices = sorted(picked)
 
             theme = _pick_theme(course_title, lesson_title)
             bespoke_scenes = await generate_bespoke_scenes_batch(
@@ -2538,10 +3021,12 @@ async def build_lesson_video_mp4(
                 all_beat_timings=all_beat_timings,
                 theme=theme,
                 usage_collector=usage_collector,
+                target_indices=target_indices,
             )
             ok_count = sum(1 for x in bespoke_scenes if x is not None)
             logger.info(
-                "[VideoGen] Bespoke scene generation done: %d/%d custom, %d template fallback",
+                "[VideoGen] Scene engine mode=%s done: %d/%d bespoke, %d template",
+                engine_mode,
                 ok_count,
                 len(scenes),
                 len(scenes) - ok_count,
@@ -2561,6 +3046,9 @@ async def build_lesson_video_mp4(
             outro_duration=outro_dur,
             next_lesson_title=next_lesson_title,
             outro_takeaway=outro_takeaway,
+            lesson_variant=lesson_variant,
+            is_last_in_module=is_last_in_module,
+            module_index=module_index,
         )
         index_html = os.path.join(tmp_dir, "index.html")
         Path(index_html).write_text(html_content, encoding="utf-8")

@@ -52,7 +52,7 @@ class Settings(BaseSettings):
     VIDEO_FPS: int = 24
     VIDEO_AUDIO_SAMPLE_RATE: int = 48000
     AUTO_QUEUE_LESSON_VIDEOS: bool = True
-    VIDEO_ENGINE_MODE: str = "template"  # "template" (clean minimal Breakeven-style) or "bespoke" (AI HTML/SVG)
+    VIDEO_ENGINE_MODE: str = "hybrid"  # "hybrid" (templates + 2-3 bespoke story scenes), "template", or "bespoke"
     ENABLE_AUDIO_BED: bool = False  # Continuous ambient music bed (off by default to keep voice crisp)
     ENABLE_BRAND_AUDIO_STINGS: bool = True  # Crisp intro/outro brand stings + light transition whooshes (no drone)
     ENABLE_BRAND_BUMPERS: bool = True  # Reusable ~2s EduSkills animated intro + ~3s outro
@@ -65,6 +65,9 @@ class Settings(BaseSettings):
     GOOGLE_DRIVE_FOLDER_ID: Optional[str] = None
     GOOGLE_DRIVE_CREDENTIALS_PATH: Optional[str] = None
     GOOGLE_DRIVE_URL_MODE: str = "preview"  # "preview" (iframe) or "direct" (uc?export=download)
+
+    # Course Generation / Final Assessment Bank
+    FINAL_EXAM_QUESTION_COUNT: int = 50  # Random unique questions served per learner from the bank
 
     # Redis / Celery
     REDIS_URL: str = "redis://redis:6379/0"

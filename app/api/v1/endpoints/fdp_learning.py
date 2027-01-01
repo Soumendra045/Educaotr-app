@@ -15,6 +15,7 @@ from app.db.session import get_async_db, get_erp_db
 from app.tasks.email_tasks import build_fdp_enrollment_email_html, send_email_task
 
 logger = logging.getLogger(__name__)
+from app.models.community_courses import CommunityCourse
 from app.models.erp_content import (
     ErpAcademyModule,
     ErpAcademyWeek,
@@ -37,6 +38,7 @@ from app.schemas.fdp_learning import (
     FacultyCertificateUploadRequest,
 )
 from app.services.certificate_verifiers import clean_text
+from app.services.s3 import generate_presigned_url
 from app.services.fdp_learning_service import (
     HYBRID_PDF_COURSE_IDS,
     HYBRID_UPLOAD_DOMAINS,
@@ -94,8 +96,9 @@ def _corporate_domain_filters():
 
 @router.get("/courses", status_code=status.HTTP_200_OK)
 async def get_corporate_courses(
-    search: Optional[str] = Query(None, description="Search by course name or corporate partner"),
+    search: Optional[str] = Query(None, description="Search by course name or partner"),
     category: Optional[str] = Query(None, description="Filter by category tag"),
+    source: str = Query("all", pattern="^(all|community|corporate)$", description="Filter course source"),
     page: int = Query(1, ge=1, description="Page number"),
     page_size: int = Query(12, ge=1, le=100, description="Courses per page"),
     current_user: User = Depends(get_current_user),
@@ -103,74 +106,155 @@ async def get_corporate_courses(
     erp_db: AsyncSession = Depends(get_erp_db),
 ):
     """
-    Course catalog for all authenticated educators (no institute restriction).
-    Returns active & open corporate courses not yet enrolled by the user.
+    Unified home learning catalog for authenticated educators.
+    Returns published Community/EduSkills courses FIRST, followed by active Corporate ERP courses,
+    excluding courses already enrolled by the user.
     """
-    enrolled_stmt = (
-        select(FacultyLearningEnrollment.domain_id)
-        .where(FacultyLearningEnrollment.user_id == current_user.user_id)
-        .distinct()
-    )
-    enrolled_domain_ids = set((await db.execute(enrolled_stmt)).scalars().all())
-
-    wishlist_stmt = select(FacultyCourseWishlist.domain_id).where(
-        FacultyCourseWishlist.user_id == current_user.user_id
-    )
-    wishlisted_domain_ids = set((await db.execute(wishlist_stmt)).scalars().all())
-
-    base_filter = _corporate_domain_filters()
-    if enrolled_domain_ids:
-        base_filter.append(ErpDomain.domain_id.notin_(enrolled_domain_ids))
-
-    tag_stmt = select(ErpDomain.category_tag).where(*base_filter)
-    all_tag_rows = (await erp_db.execute(tag_stmt)).scalars().all()
-    categories_map: dict[str, str] = {}
-    for raw_tag in all_tag_rows:
-        for tag in split_category_tags(raw_tag):
-            categories_map.setdefault(tag.lower(), tag)
-    categories = sorted(categories_map.values(), key=str.lower)
-
-    query = (
-        select(ErpDomain, ErpCorporateAcademy)
-        .outerjoin(ErpCorporateAcademy, ErpDomain.academy_id == ErpCorporateAcademy.academy_id)
-        .where(*base_filter)
-    )
-
-    if search and search.strip():
-        term = f"%{search.strip()}%"
-        query = query.where(
-            or_(
-                ErpDomain.domain_name.ilike(term),
-                ErpCorporateAcademy.academy_name.ilike(term),
-                ErpCorporateAcademy.academy_brand.ilike(term),
-            )
+    # Separate enrolled/wishlisted IDs by course_source so IDs never collide across DBs
+    enrolled_rows = (
+        await db.execute(
+            select(FacultyLearningEnrollment.course_source, FacultyLearningEnrollment.course_id)
+            .where(FacultyLearningEnrollment.user_id == current_user.user_id)
         )
+    ).all()
+    enrolled_corp_ids = {
+        did for src, did in enrolled_rows if (src or "corporate") != "community"
+    }
+    enrolled_comm_ids = {
+        did for src, did in enrolled_rows if src == "community"
+    }
 
-    query = query.order_by(ErpDomain.domain_name.asc())
-    domain_rows = (await erp_db.execute(query)).all()
+    wishlist_rows = (
+        await db.execute(
+            select(FacultyCourseWishlist.course_source, FacultyCourseWishlist.domain_id)
+            .where(FacultyCourseWishlist.user_id == current_user.user_id)
+        )
+    ).all()
+    wishlisted_corp_ids = {
+        did for src, did in wishlist_rows if (src or "corporate") != "community"
+    }
+    wishlisted_comm_ids = {
+        did for src, did in wishlist_rows if src == "community"
+    }
 
     category_filter = category.strip().lower() if category and category.strip() else None
+    search_term = search.strip() if search and search.strip() else None
+    categories_map: dict[str, str] = {}
+    courses: list[dict] = []
 
-    courses = []
-    for domain, academy in domain_rows:
-        course_tags = split_category_tags(domain.category_tag)
-        if category_filter and category_filter not in {t.lower() for t in course_tags}:
-            continue
-        courses.append({
-            "domain_id": domain.domain_id,
-            "domain_name": domain.domain_name,
-            "domain_description": domain.domain_description,
-            "domain_thumbnail": domain.domain_thumbnail,
-            "logo_info": os.path.basename(domain.domain_thumbnail) if domain.domain_thumbnail else None,
-            "category_tag": domain.category_tag,
-            "category_tags": course_tags,
-            "academy_id": domain.academy_id,
-            "academy_name": academy.academy_name if academy else None,
-            "academy_brand": academy.academy_brand if academy else None,
-            "duration_label": "1 month",
-            "is_wishlisted": domain.domain_id in wishlisted_domain_ids,
-        })
+    # 1. Published Community / EduSkills courses FIRST
+    if source in ("all", "community"):
+        comm_filters = [
+            CommunityCourse.is_deleted.is_(False),
+            CommunityCourse.is_published.is_(True),
+        ]
+        if enrolled_comm_ids:
+            comm_filters.append(CommunityCourse.course_id.notin_(enrolled_comm_ids))
 
+        comm_all_tags = (
+            await db.execute(select(CommunityCourse.category_tag).where(*comm_filters))
+        ).scalars().all()
+        for raw_tag in comm_all_tags:
+            for tag in split_category_tags(raw_tag):
+                categories_map.setdefault(tag.lower(), tag)
+
+        comm_query = select(CommunityCourse).where(*comm_filters)
+        if search_term:
+            term = f"%{search_term}%"
+            comm_query = comm_query.where(
+                or_(
+                    CommunityCourse.title.ilike(term),
+                    CommunityCourse.provider_name.ilike(term),
+                    CommunityCourse.category_tag.ilike(term),
+                )
+            )
+        comm_rows = (
+            await db.execute(comm_query.order_by(CommunityCourse.created_at.desc()))
+        ).scalars().all()
+
+        for c in comm_rows:
+            c_tags = split_category_tags(c.category_tag)
+            if category_filter and category_filter not in {t.lower() for t in c_tags}:
+                continue
+            thumb = (
+                generate_presigned_url(c.thumbnail_url)
+                if c.thumbnail_url and not str(c.thumbnail_url).startswith(("http://", "https://"))
+                else c.thumbnail_url
+            )
+            courses.append({
+                "course_source": "community",
+                "course_id": c.course_id,
+                "domain_id": c.course_id,
+                "domain_name": c.title,
+                "domain_description": c.short_description,
+                "domain_thumbnail": thumb,
+                "thumbnail_url": thumb,
+                "logo_info": None,
+                "category_tag": c.category_tag,
+                "category_tags": c_tags,
+                "academy_id": None,
+                "academy_name": c.provider_name or "EduSkills",
+                "academy_brand": c.provider_name or "EduSkills",
+                "level": c.level,
+                "duration_label": c.duration_label or f"{c.duration_hours} hrs",
+                "is_wishlisted": c.course_id in wishlisted_comm_ids,
+            })
+
+    # 2. Corporate ERP courses
+    if source in ("all", "corporate"):
+        base_filter = _corporate_domain_filters()
+        if enrolled_corp_ids:
+            base_filter.append(ErpDomain.domain_id.notin_(enrolled_corp_ids))
+
+        tag_stmt = select(ErpDomain.category_tag).where(*base_filter)
+        all_tag_rows = (await erp_db.execute(tag_stmt)).scalars().all()
+        for raw_tag in all_tag_rows:
+            for tag in split_category_tags(raw_tag):
+                categories_map.setdefault(tag.lower(), tag)
+
+        query = (
+            select(ErpDomain, ErpCorporateAcademy)
+            .outerjoin(ErpCorporateAcademy, ErpDomain.academy_id == ErpCorporateAcademy.academy_id)
+            .where(*base_filter)
+        )
+
+        if search_term:
+            term = f"%{search_term}%"
+            query = query.where(
+                or_(
+                    ErpDomain.domain_name.ilike(term),
+                    ErpCorporateAcademy.academy_name.ilike(term),
+                    ErpCorporateAcademy.academy_brand.ilike(term),
+                )
+            )
+
+        query = query.order_by(ErpDomain.domain_name.asc())
+        domain_rows = (await erp_db.execute(query)).all()
+
+        for domain, academy in domain_rows:
+            course_tags = split_category_tags(domain.category_tag)
+            if category_filter and category_filter not in {t.lower() for t in course_tags}:
+                continue
+            courses.append({
+                "course_source": "corporate",
+                "course_id": domain.domain_id,
+                "domain_id": domain.domain_id,
+                "domain_name": domain.domain_name,
+                "domain_description": domain.domain_description,
+                "domain_thumbnail": domain.domain_thumbnail,
+                "thumbnail_url": domain.domain_thumbnail,
+                "logo_info": os.path.basename(domain.domain_thumbnail) if domain.domain_thumbnail else None,
+                "category_tag": domain.category_tag,
+                "category_tags": course_tags,
+                "academy_id": domain.academy_id,
+                "academy_name": academy.academy_name if academy else None,
+                "academy_brand": academy.academy_brand if academy else None,
+                "level": None,
+                "duration_label": "1 month",
+                "is_wishlisted": domain.domain_id in wishlisted_corp_ids,
+            })
+
+    categories = sorted(categories_map.values(), key=str.lower)
     total_courses = len(courses)
     total_pages = math.ceil(total_courses / page_size) if total_courses > 0 else 0
     start = (page - 1) * page_size
@@ -327,6 +411,7 @@ async def get_corporate_course_details(
                     select(FacultyCourseWishlist.id).where(
                         FacultyCourseWishlist.user_id == current_user.user_id,
                         FacultyCourseWishlist.domain_id == domain_id,
+                        FacultyCourseWishlist.course_source == "corporate",
                     ).limit(1)
                 )
             ).scalar_one_or_none() is not None,
@@ -388,7 +473,8 @@ async def enroll_corporate_course(
         select(FacultyLearningEnrollment)
         .where(
             FacultyLearningEnrollment.user_id == current_user.user_id,
-            FacultyLearningEnrollment.domain_id == domain_id,
+            FacultyLearningEnrollment.course_id == domain_id,
+            FacultyLearningEnrollment.course_source == "corporate",
         )
         .order_by(FacultyLearningEnrollment.enrollment_id.desc())
         .limit(1)
@@ -409,7 +495,7 @@ async def enroll_corporate_course(
 
     enrollment = FacultyLearningEnrollment(
         user_id=current_user.user_id,
-        domain_id=domain_id,
+        course_id=domain_id,
         course_source="corporate",
     )
     try:
@@ -463,7 +549,8 @@ async def submit_course_review(
         select(FacultyLearningEnrollment.enrollment_id)
         .where(
             FacultyLearningEnrollment.user_id == current_user.user_id,
-            FacultyLearningEnrollment.domain_id == domain_id,
+            FacultyLearningEnrollment.course_id == domain_id,
+            FacultyLearningEnrollment.course_source == "corporate",
         )
         .limit(1)
     )
@@ -547,29 +634,56 @@ async def get_my_learning_dashboard(
     )
     enrollments = (await db.execute(enr_stmt)).scalars().all()
 
-    latest_by_domain: dict[int, FacultyLearningEnrollment] = {}
+    # Group by (course_source, course_id) so Community IDs never collide with Corporate ERP IDs
+    latest_by_key: dict[tuple[str, int], FacultyLearningEnrollment] = {}
     for enr in enrollments:
-        if enr.domain_id not in latest_by_domain:
-            latest_by_domain[enr.domain_id] = enr
+        src = "community" if enr.course_source == "community" else "corporate"
+        key = (src, enr.course_id)
+        if key not in latest_by_key:
+            latest_by_key[key] = enr
 
-    domain_ids = list(latest_by_domain.keys())
+    corp_ids = [cid for (src, cid) in latest_by_key if src == "corporate"]
+    comm_ids = [cid for (src, cid) in latest_by_key if src == "community"]
+
     domains_map: dict[int, tuple[ErpDomain, Optional[ErpCorporateAcademy]]] = {}
-    if domain_ids:
+    if corp_ids:
         dom_stmt = (
             select(ErpDomain, ErpCorporateAcademy)
             .outerjoin(ErpCorporateAcademy, ErpDomain.academy_id == ErpCorporateAcademy.academy_id)
-            .where(ErpDomain.domain_id.in_(domain_ids))
+            .where(ErpDomain.domain_id.in_(corp_ids))
         )
         for dom, acad in (await erp_db.execute(dom_stmt)).all():
             domains_map[dom.domain_id] = (dom, acad)
 
-    all_items = [
-        (enr, domains_map[did][0], domains_map[did][1])
-        for did, enr in latest_by_domain.items()
-        if did in domains_map
-    ]
+    comm_map: dict[int, CommunityCourse] = {}
+    comm_lessons_map: dict[int, int] = {}
+    if comm_ids:
+        from app.models.community_courses import CommunityCourseLesson, CommunityCourseModule
+
+        comm_rows = (
+            await db.execute(
+                select(CommunityCourse).where(
+                    CommunityCourse.course_id.in_(comm_ids),
+                    CommunityCourse.is_deleted.is_(False),
+                )
+            )
+        ).scalars().all()
+        comm_map = {c.course_id: c for c in comm_rows}
+
+        if comm_map:
+            cnt_rows = (
+                await db.execute(
+                    select(CommunityCourseModule.course_id, func.count(CommunityCourseLesson.lesson_id))
+                    .join(CommunityCourseLesson, CommunityCourseLesson.module_id == CommunityCourseModule.module_id)
+                    .where(CommunityCourseModule.course_id.in_(list(comm_map.keys())))
+                    .group_by(CommunityCourseModule.course_id)
+                )
+            ).all()
+            comm_lessons_map = {cid: cnt for cid, cnt in cnt_rows}
 
     def _is_fully_completed(enr: FacultyLearningEnrollment) -> bool:
+        if enr.course_source == "community":
+            return enr.status == "completed" and enr.assessment_status == "passed"
         return (
             enr.status == "completed"
             and enr.verification_status == "verified"
@@ -577,26 +691,77 @@ async def get_my_learning_dashboard(
             and enr.assessment_status == "passed"
         )
 
-    my_learning_count = sum(1 for enr, _, _ in all_items if not _is_fully_completed(enr))
-    completed_count = sum(1 for enr, _, _ in all_items if _is_fully_completed(enr))
-    certificates_count = sum(1 for enr, _, _ in all_items if enr.assessment_status == "passed")
+    all_items: list[dict] = []
+    for (src, cid), enr in latest_by_key.items():
+        if src == "community":
+            c = comm_map.get(cid)
+            if not c:
+                continue
+            thumb = (
+                generate_presigned_url(c.thumbnail_url)
+                if c.thumbnail_url and not str(c.thumbnail_url).startswith(("http://", "https://"))
+                else c.thumbnail_url
+            )
+            all_items.append({
+                "enr": enr,
+                "course_source": "community",
+                "course_id": c.course_id,
+                "domain_id": c.course_id,
+                "domain_name": c.title,
+                "domain_thumbnail": thumb,
+                "thumbnail_url": thumb,
+                "logo_info": None,
+                "category_tag": c.category_tag,
+                "category_tags": split_category_tags(c.category_tag),
+                "academy_name": c.provider_name or "EduSkills",
+                "academy_brand": c.provider_name or "EduSkills",
+                "duration_label": c.duration_label or f"{c.duration_hours} hrs",
+                "lessons_count": comm_lessons_map.get(c.course_id, 0),
+                "course_access_link": None,
+            })
+        else:
+            pair = domains_map.get(cid)
+            if not pair:
+                continue
+            dom, acad = pair
+            all_items.append({
+                "enr": enr,
+                "course_source": "corporate",
+                "course_id": dom.domain_id,
+                "domain_id": dom.domain_id,
+                "domain_name": dom.domain_name,
+                "domain_thumbnail": dom.domain_thumbnail,
+                "thumbnail_url": dom.domain_thumbnail,
+                "logo_info": os.path.basename(dom.domain_thumbnail) if dom.domain_thumbnail else None,
+                "category_tag": dom.category_tag,
+                "category_tags": split_category_tags(dom.category_tag),
+                "academy_name": acad.academy_name if acad else None,
+                "academy_brand": acad.academy_brand if acad else None,
+                "duration_label": "1 month",
+                "lessons_count": 0,
+                "course_access_link": dom.course_access_link,
+            })
+
+    my_learning_count = sum(1 for item in all_items if not _is_fully_completed(item["enr"]))
+    completed_count = sum(1 for item in all_items if _is_fully_completed(item["enr"]))
+    certificates_count = sum(1 for item in all_items if item["enr"].assessment_status == "passed")
 
     if normalized_tab == "my_learning":
-        filtered_items = [item for item in all_items if not _is_fully_completed(item[0])]
+        filtered_items = [item for item in all_items if not _is_fully_completed(item["enr"])]
     elif normalized_tab == "completed":
-        filtered_items = [item for item in all_items if _is_fully_completed(item[0])]
+        filtered_items = [item for item in all_items if _is_fully_completed(item["enr"])]
     else:
-        filtered_items = [item for item in all_items if item[0].assessment_status == "passed"]
+        filtered_items = [item for item in all_items if item["enr"].assessment_status == "passed"]
 
     if search and search.strip():
         term = search.strip().lower()
         filtered_items = [
-            (enr, dom, acad)
-            for enr, dom, acad in filtered_items
-            if term in (dom.domain_name or "").lower()
-            or term in (dom.category_tag or "").lower()
-            or term in ((acad.academy_name if acad else "") or "").lower()
-            or term in ((acad.academy_brand if acad else "") or "").lower()
+            item
+            for item in filtered_items
+            if term in (item["domain_name"] or "").lower()
+            or term in (item["category_tag"] or "").lower()
+            or term in (item["academy_name"] or "").lower()
+            or term in (item["academy_brand"] or "").lower()
         ]
 
     total_courses = len(filtered_items)
@@ -604,7 +769,7 @@ async def get_my_learning_dashboard(
     start = (page - 1) * page_size
     paginated_items = filtered_items[start : start + page_size]
 
-    page_domain_ids = [dom.domain_id for _, dom, _ in paginated_items]
+    page_domain_ids = [item["domain_id"] for item in paginated_items if item["course_source"] == "corporate"]
     lessons_count_map: dict[int, int] = {}
     if page_domain_ids:
         lesson_stmt = (
@@ -629,29 +794,36 @@ async def get_my_learning_dashboard(
 
     courses = [
         {
-            "enrollment_id": enr.enrollment_id,
-            "domain_id": dom.domain_id,
-            "domain_name": dom.domain_name,
-            "domain_thumbnail": dom.domain_thumbnail,
-            "logo_info": os.path.basename(dom.domain_thumbnail) if dom.domain_thumbnail else None,
-            "category_tag": dom.category_tag,
-            "category_tags": split_category_tags(dom.category_tag),
-            "academy_name": acad.academy_name if acad else None,
-            "academy_brand": acad.academy_brand if acad else None,
-            "duration_label": "1 month",
-            "lessons_count": lessons_count_map.get(dom.domain_id, 0),
-            "progress_percent": enr.progress_percent,
-            "status": enr.status,
-            "verification_status": enr.verification_status,
-            "verification_completed": enr.verification_completed,
-            "assessment_status": enr.assessment_status,
-            "assessment_score": enr.assessment_score,
-            "grade": enr.grade,
-            "assessment_attempts": enr.assessment_attempts or 0,
-            "attempts_remaining": max(0, FDP_ASSESSMENT_MAX_ATTEMPTS - (enr.assessment_attempts or 0)),
-            "course_access_link": dom.course_access_link,
+            "enrollment_id": item["enr"].enrollment_id,
+            "course_source": item["course_source"],
+            "course_id": item["course_id"],
+            "domain_id": item["domain_id"],
+            "domain_name": item["domain_name"],
+            "domain_thumbnail": item["domain_thumbnail"],
+            "thumbnail_url": item["thumbnail_url"],
+            "logo_info": item["logo_info"],
+            "category_tag": item["category_tag"],
+            "category_tags": item["category_tags"],
+            "academy_name": item["academy_name"],
+            "academy_brand": item["academy_brand"],
+            "duration_label": item["duration_label"],
+            "lessons_count": (
+                lessons_count_map.get(item["domain_id"], 0)
+                if item["course_source"] == "corporate"
+                else item["lessons_count"]
+            ),
+            "progress_percent": item["enr"].progress_percent,
+            "status": item["enr"].status,
+            "verification_status": item["enr"].verification_status,
+            "verification_completed": item["enr"].verification_completed,
+            "assessment_status": item["enr"].assessment_status,
+            "assessment_score": item["enr"].assessment_score,
+            "grade": item["enr"].grade,
+            "assessment_attempts": item["enr"].assessment_attempts or 0,
+            "attempts_remaining": max(0, FDP_ASSESSMENT_MAX_ATTEMPTS - (item["enr"].assessment_attempts or 0)),
+            "course_access_link": item["course_access_link"],
         }
-        for enr, dom, acad in paginated_items
+        for item in paginated_items
     ]
 
     return {
@@ -700,7 +872,7 @@ async def get_enrolled_course_player(
     dom_stmt = (
         select(ErpDomain, ErpCorporateAcademy)
         .outerjoin(ErpCorporateAcademy, ErpDomain.academy_id == ErpCorporateAcademy.academy_id)
-        .where(ErpDomain.domain_id == enrollment.domain_id)
+        .where(ErpDomain.domain_id == enrollment.course_id)
         .limit(1)
     )
     dom_row = (await erp_db.execute(dom_stmt)).first()
@@ -812,7 +984,7 @@ async def complete_enrollment_step(
             detail="Enrollment not found",
         )
 
-    modules, steps_by_module = await get_ordered_modules_and_steps(erp_db, enrollment.domain_id)
+    modules, steps_by_module = await get_ordered_modules_and_steps(erp_db, enrollment.course_id)
     ordered_step_ids = [
         step.step_id
         for mod in modules
@@ -1428,7 +1600,10 @@ async def get_course_wishlist(
     wishlist_rows = (
         await db.execute(
             select(FacultyCourseWishlist)
-            .where(FacultyCourseWishlist.user_id == current_user.user_id)
+            .where(
+                FacultyCourseWishlist.user_id == current_user.user_id,
+                FacultyCourseWishlist.course_source == "corporate",
+            )
             .order_by(FacultyCourseWishlist.created_at.desc())
         )
     ).scalars().all()
@@ -1449,9 +1624,10 @@ async def get_course_wishlist(
     enrolled_ids = set(
         (
             await db.execute(
-                select(FacultyLearningEnrollment.domain_id).where(
+                select(FacultyLearningEnrollment.course_id).where(
                     FacultyLearningEnrollment.user_id == current_user.user_id,
-                    FacultyLearningEnrollment.domain_id.in_(domain_ids),
+                    FacultyLearningEnrollment.course_source == "corporate",
+                    FacultyLearningEnrollment.course_id.in_(domain_ids),
                 )
             )
         ).scalars().all()
@@ -1511,6 +1687,7 @@ async def add_course_to_wishlist(
             select(FacultyCourseWishlist).where(
                 FacultyCourseWishlist.user_id == current_user.user_id,
                 FacultyCourseWishlist.domain_id == domain_id,
+                FacultyCourseWishlist.course_source == "corporate",
             ).limit(1)
         )
     ).scalar_one_or_none()
@@ -1551,6 +1728,7 @@ async def remove_course_from_wishlist(
             select(FacultyCourseWishlist).where(
                 FacultyCourseWishlist.user_id == current_user.user_id,
                 FacultyCourseWishlist.domain_id == domain_id,
+                FacultyCourseWishlist.course_source == "corporate",
             ).limit(1)
         )
     ).scalar_one_or_none()

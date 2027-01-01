@@ -16,6 +16,7 @@ from decimal import Decimal
 from app.models.community_courses import (
     AIUsageLog,
     CommunityCourse,
+    CommunityCourseAssessmentQuestion,
     CommunityCourseLesson,
     CommunityCourseModule,
     CommunityCourseQuestion,
@@ -39,6 +40,7 @@ from app.services.course_generator_service import (
     format_duration_label,
     generate_course_outline,
     generate_course_quiz,
+    generate_module_assessment_bank,
     generate_module_lessons_content,
     generate_module_quiz,
     normalize_gemini_model,
@@ -345,7 +347,7 @@ async def generate_course_with_gemini(
                         )
                     )
 
-        # Step 3: Optional quiz generation
+        # Step 3: Optional overall course quiz generation (saved in community_course_questions, module_id=NULL)
         questions_saved = 0
         if payload.include_quiz and module_titles:
             logger.info(
@@ -590,14 +592,6 @@ async def create_community_course(
     )
 
     await db.commit()
-    logger.info(
-        "[CourseGen] COMPLETE course_id=%d modules=%d lessons=%d questions=%d total_time=%.1fs",
-        course.course_id,
-        total_modules,
-        total_lessons_saved,
-        questions_saved,
-        time.perf_counter() - gen_start,
-    )
     full_course = await _load_course_full(db, course.course_id)
     return _build_admin_detail(full_course)
 
@@ -709,14 +703,6 @@ async def update_community_course(
     )
 
     await db.commit()
-    logger.info(
-        "[CourseGen] COMPLETE course_id=%d modules=%d lessons=%d questions=%d total_time=%.1fs",
-        course.course_id,
-        total_modules,
-        total_lessons_saved,
-        questions_saved,
-        time.perf_counter() - gen_start,
-    )
     full_course = await _load_course_full(db, course.course_id)
     return _build_admin_detail(full_course)
 
@@ -1465,7 +1451,7 @@ async def regenerate_course_in_place(
                     )
                 )
 
-    # Final course assessment (module_id=NULL)
+    # Overall course quiz (module_id=NULL)
     if include_quiz and module_titles:
         quiz_items = await generate_course_quiz(
             course_title=new_title,
@@ -1508,3 +1494,144 @@ async def regenerate_course_in_place(
 
     refreshed = await _load_course_full(db, course_id)
     return _build_admin_detail(refreshed)
+
+
+@router.post("/{course_id}/generate-final-bank", status_code=status.HTTP_200_OK)
+async def generate_course_final_bank(
+    course_id: int,
+    total: int = Query(default=120, ge=20, le=200),
+    db: AsyncSession = Depends(get_async_db),
+    admin: User = Depends(require_admin),
+):
+    """
+    Generate a dedicated final assessment MCQ bank (e.g. 100-120 questions) for a course,
+    batched per module for high quality and zero JSON truncation.
+    Replaces any existing bank questions for this course.
+    """
+    course = (
+        await db.execute(
+            select(CommunityCourse)
+            .where(CommunityCourse.course_id == course_id, CommunityCourse.is_deleted.is_(False))
+            .options(selectinload(CommunityCourse.modules).selectinload(CommunityCourseModule.lessons))
+        )
+    ).scalar_one_or_none()
+    if not course:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Course not found.")
+    if not course.modules:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Course has no modules yet.")
+
+    modules = sorted(course.modules, key=lambda m: m.sort_order)
+    m_count = len(modules)
+    base_per_mod = total // m_count
+    remainder = total % m_count
+
+    usage_records: list[dict] = []
+    new_rows: list[CommunityCourseAssessmentQuestion] = []
+    per_module_counts: list[dict] = []
+
+    for idx, mod in enumerate(modules):
+        target_for_mod = base_per_mod + (1 if idx < remainder else 0)
+        lesson_summaries = [
+            f"{l.title}: {(l.content_text or '')[:220].replace(chr(10), ' ')}"
+            for l in sorted(mod.lessons, key=lambda x: x.sort_order)
+        ]
+        if not lesson_summaries:
+            lesson_summaries = [mod.title]
+
+        q_items = await generate_module_assessment_bank(
+            course_title=course.title,
+            level=course.level,
+            module_title=mod.title,
+            lesson_summaries=lesson_summaries,
+            question_count=target_for_mod,
+            usage_collector=usage_records,
+        )
+        saved_mod = 0
+        for q in q_items:
+            options = q.get("options")
+            q_text = str(q.get("question_text") or "").strip()
+            if not q_text or not isinstance(options, list) or len(options) != 4:
+                continue
+            correct_idx = q.get("correct_option_index", 0)
+            if not isinstance(correct_idx, int) or not (0 <= correct_idx <= 3):
+                correct_idx = 0
+            diff = str(q.get("difficulty") or "medium").strip().lower()
+            if diff not in ("easy", "medium", "hard"):
+                diff = "medium"
+            new_rows.append(
+                CommunityCourseAssessmentQuestion(
+                    course_source="community",
+                    course_id=course.course_id,
+                    module_id=mod.module_id,
+                    question_text=q_text,
+                    options=[str(o) for o in options],
+                    correct_option_index=correct_idx,
+                    explanation=q.get("explanation"),
+                    difficulty=diff,
+                )
+            )
+            saved_mod += 1
+        per_module_counts.append({"module_id": mod.module_id, "title": mod.title, "questions": saved_mod})
+
+    if not new_rows:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="Failed to generate valid bank questions.")
+
+    # Replace previous final bank atomically
+    from sqlalchemy import delete as sa_delete
+
+    await db.execute(
+        sa_delete(CommunityCourseAssessmentQuestion).where(
+            CommunityCourseAssessmentQuestion.course_source == "community",
+            CommunityCourseAssessmentQuestion.course_id == course.course_id,
+        )
+    )
+    db.add_all(new_rows)
+    for rec in usage_records:
+        db.add(AIUsageLog(user_id=admin.user_id, course_id=course.course_id, **rec))
+    await db.commit()
+
+    total_cost = round(sum(float(r.get("total_cost_usd") or 0) for r in usage_records), 6)
+    return {
+        "message": "Final assessment question bank generated.",
+        "course_id": course.course_id,
+        "total_generated": len(new_rows),
+        "per_module": per_module_counts,
+        "total_ai_cost_usd": total_cost,
+    }
+
+
+@router.get("/{course_id}/final-bank", status_code=status.HTTP_200_OK)
+async def get_course_final_bank(
+    course_id: int,
+    course_source: str = Query(default="community", pattern="^(community|corporate)$"),
+    db: AsyncSession = Depends(get_async_db),
+    admin: User = Depends(require_admin),
+):
+    """Inspect the dedicated final assessment question bank for a community or corporate course."""
+    rows = (
+        await db.execute(
+            select(CommunityCourseAssessmentQuestion)
+            .where(
+                CommunityCourseAssessmentQuestion.course_source == course_source,
+                CommunityCourseAssessmentQuestion.course_id == course_id,
+            )
+            .order_by(CommunityCourseAssessmentQuestion.question_id.asc())
+        )
+    ).scalars().all()
+    return {
+        "course_source": course_source,
+        "course_id": course_id,
+        "total_questions": len(rows),
+        "questions": [
+            {
+                "question_id": q.question_id,
+                "module_id": q.module_id,
+                "difficulty": q.difficulty,
+                "question_text": q.question_text,
+                "options": q.options,
+                "correct_option_index": q.correct_option_index,
+                "explanation": q.explanation,
+            }
+            for q in rows
+        ],
+    }

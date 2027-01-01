@@ -192,7 +192,8 @@ async def get_faculty_enrollment(
 ) -> FacultyLearningEnrollment:
     stmt = select(FacultyLearningEnrollment).where(
         FacultyLearningEnrollment.user_id == user_id,
-        FacultyLearningEnrollment.domain_id == domain_id,
+        FacultyLearningEnrollment.course_id == domain_id,
+        FacultyLearningEnrollment.course_source == "corporate",
     )
     if enrollment_id is not None:
         stmt = stmt.where(FacultyLearningEnrollment.enrollment_id == enrollment_id)

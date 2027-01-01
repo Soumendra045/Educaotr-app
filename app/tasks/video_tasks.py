@@ -78,6 +78,24 @@ async def _run_lesson_video_pipeline(lesson_id: int, admin_user_id: int | None =
         ).first()
         next_lesson_title = next_lesson_row[0] if next_lesson_row else None
 
+        # Course-wide video sequence index (A -> B -> C -> A -> B -> C, ignoring modules & articles)
+        course_video_ids = (
+            await db.execute(
+                select(CommunityCourseLesson.lesson_id)
+                .join(CommunityCourseModule, CommunityCourseLesson.module_id == CommunityCourseModule.module_id)
+                .where(
+                    CommunityCourseModule.course_id == course_id,
+                    CommunityCourseLesson.content_type == "video",
+                )
+                .order_by(CommunityCourseModule.sort_order.asc(), CommunityCourseLesson.sort_order.asc(), CommunityCourseLesson.lesson_id.asc())
+            )
+        ).scalars().all()
+        try:
+            course_video_index = course_video_ids.index(lesson_id)
+        except ValueError:
+            course_video_index = max(0, int(lesson.sort_order or 1) - 1)
+        course_pack_variant = course_video_index % 3
+
         lesson.video_status = "rendering"
         lesson.video_error = None
         lesson.updated_at = datetime.utcnow()
@@ -114,7 +132,9 @@ async def _run_lesson_video_pipeline(lesson_id: int, admin_user_id: int | None =
                 )
 
         # 1. Generate storyboard + female narration script via Gemini
-        logger.info("[VideoTask] START lesson_id=%d title=%r", lesson_id, lesson_title)
+        mod_idx = max(0, int(module.sort_order or 1) - 1)
+        lesson_variant = course_pack_variant
+        logger.info("[VideoTask] START lesson_id=%d title=%r (video_index=%d, pack=%s)", lesson_id, lesson_title, course_video_index, ("A", "B", "C")[lesson_variant])
         scenes = await generate_lesson_video_scenes(
             course_title=course_title,
             level=course_level,
@@ -123,6 +143,7 @@ async def _run_lesson_video_pipeline(lesson_id: int, admin_user_id: int | None =
             lesson_content=lesson_content,
             educator_tip=educator_tip,
             target_minutes=target_minutes,
+            lesson_variant=lesson_variant,
             usage_collector=usage_records,
         )
         if not scenes:
@@ -139,6 +160,9 @@ async def _run_lesson_video_pipeline(lesson_id: int, admin_user_id: int | None =
             next_lesson_title=next_lesson_title,
             outro_takeaway=outro_takeaway,
             sync_manifest_out=sync_manifest,
+            lesson_variant=lesson_variant,
+            is_last_in_module=(next_lesson_title is None),
+            module_index=mod_idx,
         )
 
         # 2b. Automated QA check (blank frames, stream integrity, long silence, sync alignment) before upload
